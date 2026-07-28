@@ -137,20 +137,36 @@ class AlexaRemote extends EventEmitter {
         this.activityUpdateRunning = false;
     }
 
+    /**
+     * Sets and parses the cookie session data for Alexa API requests.
+     * Preserves all session cookies including extended registration cookies (x-acbit, sess-at-acbit, etc.).
+     *
+     * @public
+     * @method setCookie
+     * @param {string|object} _cookie - The cookie string or registration data object containing localCookie, csrf, and token metadata (mandatory).
+     * @returns {void}
+     * @example
+     * alexaRemote.setCookie('csrf=12345; session-id=259-...; ubid-acbit=262-...; at-acbit=Atza|...; x-acbit=HvSt...; sess-at-acbit=xAOR...');
+     * // Or passing registration object:
+     * alexaRemote.setCookie({ localCookie: 'csrf=12345; ...', refreshToken: 'Atnr|...' });
+     */
     setCookie(_cookie) {
         if (!_cookie) return;
         if (typeof _cookie === 'string') {
             this.cookie = _cookie;
         }
-        else if (_cookie && _cookie.cookie && typeof _cookie.cookie === 'string') {
-            this.cookie = _cookie.cookie;
-        }
-        else if (_cookie && _cookie.localCookie && typeof _cookie.localCookie === 'string') {
-            this.cookie = _cookie.localCookie;
-            this._options.formerRegistrationData = this.cookieData = _cookie;
-        }
-        else if (_cookie && _cookie.cookie && typeof _cookie.cookie === 'object') {
-            return this.setCookie(_cookie.cookie);
+        else if (_cookie && typeof _cookie === 'object') {
+            if (_cookie.localCookie && typeof _cookie.localCookie === 'string') {
+                this.cookie = _cookie.localCookie;
+                this._options.formerRegistrationData = this.cookieData = _cookie;
+            }
+            else if (_cookie.cookie && typeof _cookie.cookie === 'string') {
+                this.cookie = _cookie.cookie;
+                this._options.formerRegistrationData = this.cookieData = this.cookieData || _cookie;
+            }
+            else if (_cookie.cookie && typeof _cookie.cookie === 'object') {
+                return this.setCookie(_cookie.cookie);
+            }
         }
 
         if (!this.cookie || typeof this.cookie !== 'string') return;
