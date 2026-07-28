@@ -29,31 +29,42 @@ class AlexaHttp2Push extends EventEmitter {
         return this.connectionActive;
     }
 
+    /**
+     * Resolves the regional HTTP/2 Push dispatch host based on options or amazonPage TLD.
+     *
+     * @private
+     * @method _getPushDispatchHost
+     * @returns {string} The regional host domain for HTTP/2 Push connection.
+     * @example
+     * const host = this._getPushDispatchHost(); // e.g. "eu-bob-dispatch-prod-alexa.amazon.it"
+     */
+    _getPushDispatchHost() {
+        if (this._options.pushDispatchHost) {
+            return this._options.pushDispatchHost;
+        }
+
+        const page = (this._options.amazonPage || 'amazon.com').toLowerCase();
+
+        // North America (NA) Region
+        if (['amazon.com', 'amazon.ca', 'amazon.com.mx', 'amazon.com.br'].includes(page)) {
+            return `na-bob-dispatch-prod-alexa.${page}`;
+        }
+
+        // Far East (FE) Region
+        if (['amazon.co.jp', 'amazon.com.au', 'amazon.com.in', 'amazon.co.nz'].includes(page)) {
+            return `fe-bob-dispatch-prod-alexa.${page}`;
+        }
+
+        // Europe (EU) Region & fallback
+        return `eu-bob-dispatch-prod-alexa.${page}`;
+    }
+
     connect() {
         this.inClosing = false;
         this.update_access_token(token => {
             this.access_token = token;
 
-            let host = 'bob-dispatch-prod-eu.amazon.com';
-            if (this._options.pushDispatchHost) {
-                host = this._options.pushDispatchHost;
-            } else if (this._options.amazonPage === 'amazon.com') {
-                host = 'bob-dispatch-prod-na.amazon.com';
-            } else if (this._options.amazonPage === 'amazon.ca') {
-                host = 'bob-dispatch-prod-na.amazon.com';
-            } else if (this._options.amazonPage === 'amazon.com.mx') {
-                host = 'bob-dispatch-prod-na.amazon.com';
-            } else if (this._options.amazonPage === 'amazon.com.br') {
-                host = 'bob-dispatch-prod-na.amazon.com';
-            } else if (this._options.amazonPage === 'amazon.co.jp') {
-                host = 'bob-dispatch-prod-fe.amazon.com';
-            } else if (this._options.amazonPage === 'amazon.com.au') {
-                host = 'bob-dispatch-prod-fe.amazon.com';
-            } else if (this._options.amazonPage === 'amazon.com.in') {
-                host = 'bob-dispatch-prod-fe.amazon.com';
-            } else if (this._options.amazonPage === 'amazon.co.nz') {
-                host = 'bob-dispatch-prod-fe.amazon.com';
-            }
+            const host = this._getPushDispatchHost();
             this._options.logger && this._options.logger(`Alexa-Remote HTTP2-PUSH: Use host ${host}`);
 
 
@@ -301,9 +312,14 @@ class AlexaHttp2Push extends EventEmitter {
     }
 
     /**
-     * Real verification of HTTP/2 Push connection status
-     * Checks all internal states to ensure the connection is actually active
-     * @returns {boolean} true only if HTTP/2 connection is really active and working
+     * Real verification of HTTP/2 Push connection status.
+     * Checks all internal client, stream, and pong states to ensure the connection is actually active.
+     *
+     * @public
+     * @method isConnectedV2
+     * @returns {boolean} True only if HTTP/2 connection is active, healthy, and receiving pongs.
+     * @example
+     * const isHealthy = http2push.isConnectedV2();
      */
     isConnectedV2() {
         // Check connectionActive flag
@@ -351,12 +367,20 @@ class AlexaHttp2Push extends EventEmitter {
     }
 
     /**
-     * Performs an active HTTP/2 ping to verify the connection is really working
-     * This method sends an HTTP/2 ping frame and waits for the pong response
-     * @param {Function} callback - Callback function (err, duration, isAlive)
-     *                              - err: Error object if ping fails
-     *                              - duration: Round-trip time in milliseconds
-     *                              - isAlive: boolean indicating if connection is alive
+     * Performs an active HTTP/2 ping to verify the connection is alive and working.
+     * Sends an HTTP/2 ping frame and measures round-trip time.
+     *
+     * @public
+     * @method ping
+     * @param {Function} [callback] - Callback function called upon ping response (mandatory/optional).
+     *                                Param `err`: Error object if ping fails.
+     *                                Param `duration`: Round-trip time in milliseconds.
+     *                                Param `isAlive`: Boolean indicating connection status.
+     * @returns {void}
+     * @example
+     * http2push.ping((err, duration, isAlive) => {
+     *   if (isAlive) console.log(`Ping OK in ${duration}ms`);
+     * });
      */
     ping(callback) {
         // Check client existence
@@ -435,9 +459,15 @@ class AlexaHttp2Push extends EventEmitter {
     }
 
     /**
-     * Force close the HTTP/2 connection with automatic fallback
-     * Ensures onHttp2Close is called even if events don't fire
-     * @param {string} reason - Reason for closing
+     * Force closes the HTTP/2 connection with automatic fallback.
+     * Ensures event cleanup and disconnection handling even if socket events do not fire.
+     *
+     * @public
+     * @method forceClose
+     * @param {string} [reason] - Reason description for force closing (optional).
+     * @returns {void}
+     * @example
+     * http2push.forceClose('Ping timeout after 30s');
      */
     forceClose(reason) {
         this._options.logger && this._options.logger(`Alexa-Remote HTTP2-PUSH: Force closing - ${reason}`);
