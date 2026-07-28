@@ -2595,6 +2595,53 @@ class AlexaRemote extends EventEmitter {
         this.httpsGet(`/api/device-notification-state/${dev.deviceType}/${dev.softwareVersion}/${dev.serialNumber}`, callback, flags);
     }
 
+    /**
+     * Sets the speaker volume level for a specific Echo device using the modern v2 audio API.
+     *
+     * @public
+     * @method setDeviceVolume
+     * @param {string|object} serialOrName - The device serial number, device object, or friendly name (mandatory).
+     * @param {number|string} volume - Target volume level between 0 and 100 (mandatory).
+     * @param {Function} [callback] - Callback function receiving (err, responseData) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.setDeviceVolume('Echo Test', 25, (err, res) => {
+     *   if (!err) console.log('Volume set to:', res.speakerVolume);
+     * });
+     */
+    setDeviceVolume(serialOrName, volume, callback) {
+        const dev = this.find(serialOrName);
+        if (!dev) return callback && callback(new Error('Unknown Device or Serial number'), null);
+
+        const targetVolume = Math.max(0, Math.min(100, parseInt(volume, 10) || 0));
+        let currentVol = 0;
+        if (dev.volume !== undefined && dev.volume !== null) {
+            currentVol = parseInt(dev.volume, 10) || 0;
+        } else if (dev.volumeLevel !== undefined && dev.volumeLevel !== null) {
+            currentVol = parseInt(dev.volumeLevel, 10) || 0;
+        }
+        const amount = targetVolume - currentVol;
+
+        const flags = {
+            method: 'PUT',
+            data: JSON.stringify({
+                dsn: dev.serialNumber,
+                deviceType: dev.deviceType,
+                amount: amount,
+                volume: targetVolume,
+                muted: false,
+                synchronous: true
+            })
+        };
+
+        this.httpsGet(`/api/devices/${dev.deviceType}/${dev.serialNumber}/audio/v2/speakerVolume`, (err, res) => {
+            if (!err && res && typeof res.speakerVolume === 'number') {
+                dev.volume = res.speakerVolume;
+            }
+            callback && callback(err, res);
+        }, flags);
+    }
+
     sendCommand(serialOrName, command, value, callback) {
         return this.sendMessage(serialOrName, command, value, callback);
     }
@@ -2612,13 +2659,13 @@ class AlexaRemote extends EventEmitter {
             case 'rewind':
                 commandObj.type = `${command.substr(0, 1).toUpperCase() + command.substr(1)}Command`;
                 break;
-            case 'volume':
-                commandObj.type = 'VolumeLevelCommand';
-                commandObj.volumeLevel = ~~value;
-                if (commandObj.volumeLevel < 0 || commandObj.volumeLevel > 100) {
-                    return callback(new Error('Volume needs to be between 0 and 100'));
+            case 'volume': {
+                const targetVolume = parseInt(value, 10);
+                if (isNaN(targetVolume) || targetVolume < 0 || targetVolume > 100) {
+                    return callback && callback(new Error('Volume needs to be between 0 and 100'));
                 }
-                break;
+                return this.setDeviceVolume(dev, targetVolume, callback);
+            }
             case 'shuffle':
                 commandObj.type = 'ShuffleCommand';
                 commandObj.shuffle = (value === 'on' || value === true);
