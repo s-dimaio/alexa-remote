@@ -10,7 +10,7 @@ const fsPath = require('path');
 
 const EventEmitter = require('events');
 
-const officialUserAgent = 'AppleWebKit PitanguiBridge/2.2.595606.0-[HARDWARE=iPhone14_7][SOFTWARE=17.4.1][DEVICE=iPhone]';
+const officialUserAgent = 'PitanguiBridge/2.2.695641.0-[PLATFORM=Android][MANUFACTURER=samsung][RELEASE=12][BRAND=samsung][SDK=31][MODEL=SM-A125F]';
 
 function _00(val) {
     let s = val.toString();
@@ -1322,14 +1322,17 @@ class AlexaRemote extends EventEmitter {
             method: 'GET',
             timeout: flags.timeout || 10000,
             headers: {
-                'User-Agent' : `${officialUserAgent} ${this._options.apiUserAgentPostfix}`.trim(),
+                'User-Agent': `${officialUserAgent} ${this._options.apiUserAgentPostfix || ''}`.trim(),
                 'Content-Type': 'application/json; charset=utf-8',
                 'Accept': 'application/json; charset=utf-8',
-                'Accept-Language': this._options.acceptLanguage || 'de-DE',
+                'Accept-Language': this._options.acceptLanguage || 'en-US,en;q=0.9',
+                'x-amzn-alexa-app': 'eyJhcHBJZCI6ImFtem4xLmFwcGxpY2F0aW9uLmQ4MjQ4YzcxMWU4ODRlN2JhZjk5ZTZiMzdjN2MyOGIwIiwidmVyc2lvbiI6IjEuMCIsImFwcFZlcnNpb24iOiIyMDIyLjEwLjEwIn0=',
+                'routines-version': '3.0.294761',
+                'x-amzn-timezoneid': this._options.timezone || 'UTC',
                 'Referer': `https://alexa.${this._options.amazonPage}/spa/index.html`,
                 'Origin': `https://alexa.${this._options.amazonPage}`,
-                'csrf' : this.csrf,
-                'Cookie' : this.cookie,
+                'csrf': this.csrf,
+                'Cookie': this.cookie,
                 'Accept-Encoding': 'gzip, deflate'
             }
         };
