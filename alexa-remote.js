@@ -1532,11 +1532,55 @@ class AlexaRemote extends EventEmitter {
         this.httpsGet(`/api/media/state?deviceSerialNumber=${dev.serialNumber}&deviceType=${dev.deviceType}&screenWidth=1392&_=%t`, callback);
     }
 
+    /**
+     * Gets detailed player info (track title, artist, album art URL, progress) for a specific Echo device.
+     *
+     * @public
+     * @method getPlayerInfo
+     * @param {string|object} serialOrName - Device serial number, device object, or friendly name (mandatory).
+     * @param {Function} callback - Callback function receiving (err, playerInfoData) (mandatory).
+     * @returns {void}
+     * @example
+     * alexaRemote.getPlayerInfo('Echo Test', (err, res) => {
+     *   if (!err) console.log('Playing title:', res.playerInfo.infoText.title);
+     * });
+     */
     getPlayerInfo(serialOrName, callback) {
         const dev = this.find(serialOrName);
         if (!dev) return callback && callback(new Error('Unknown Device or Serial number'), null);
 
         this.httpsGet(`/api/np/player?deviceSerialNumber=${dev.serialNumber}&deviceType=${dev.deviceType}&screenWidth=1392&_=%t`, callback);
+    }
+
+    /**
+     * Retrieves all active media sessions across Echo devices in the account.
+     * Uses the modern /api/np/list-media-sessions batch endpoint discovered via reverse engineering.
+     *
+     * @public
+     * @method listMediaSessions
+     * @param {string|object} [serialOrName] - Optional device serial number, device object, or options object.
+     * @param {Function} callback - Callback function receiving (err, responseData) (mandatory).
+     * @returns {void}
+     * @example
+     * alexaRemote.listMediaSessions((err, res) => {
+     *   if (!err) console.log('Active media sessions:', res.mediaSessionList);
+     * });
+     */
+    listMediaSessions(serialOrName, callback) {
+        if (typeof serialOrName === 'function') {
+            callback = serialOrName;
+            serialOrName = null;
+        }
+
+        let queryPath = '/api/np/list-media-sessions';
+        if (serialOrName) {
+            const dev = this.find(serialOrName);
+            if (dev) {
+                queryPath += `?deviceSerialNumber=${dev.serialNumber}&deviceType=${dev.deviceType}`;
+            }
+        }
+
+        return this.httpsGet(queryPath, callback);
     }
 
     /** @deprecated Use getListsV2 instead */
@@ -2642,6 +2686,107 @@ class AlexaRemote extends EventEmitter {
         }, flags);
     }
 
+    /**
+     * Sends modern media player control commands (play, pause, next, previous) to an Echo device.
+     * Uses the modern /api/np/control-media-session API endpoint.
+     *
+     * @public
+     * @method sendMediaControlCommand
+     * @param {string|object} serialOrName - The device serial number, device object, or friendly name (mandatory).
+     * @param {string} command - Media command: 'play', 'pause', 'next', or 'previous' (mandatory).
+     * @param {Function} [callback] - Callback function receiving (err, responseData) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.sendMediaControlCommand('Echo Test', 'pause', (err, res) => {
+     *   if (!err) console.log('Media paused successfully');
+     * });
+     */
+    sendMediaControlCommand(serialOrName, command, callback) {
+        const dev = this.find(serialOrName);
+        if (!dev) return callback && callback(new Error('Unknown Device or Serial number'), null);
+
+        let commandType;
+        let legacyType;
+        switch ((command || '').toLowerCase()) {
+            case 'play':
+            case 'resume':
+                commandType = 'NPResumeCommand';
+                legacyType = 'PlayCommand';
+                break;
+            case 'pause':
+                commandType = 'NPPauseCommand';
+                legacyType = 'PauseCommand';
+                break;
+            case 'next':
+                commandType = 'NPNextCommand';
+                legacyType = 'NextCommand';
+                break;
+            case 'previous':
+                commandType = 'NPPreviousCommand';
+                legacyType = 'PreviousCommand';
+                break;
+            default:
+                return callback && callback(new Error(`Unsupported media command: ${command}`));
+        }
+
+        const executeLegacyCommand = () => {
+            const commandObj = { contentFocusClientId: null, type: legacyType };
+            return this.httpsGet(
+                `/api/np/command?deviceSerialNumber=${dev.serialNumber}&deviceType=${dev.deviceType}`,
+                callback,
+                {
+                    method: 'POST',
+                    data: JSON.stringify(commandObj)
+                }
+            );
+        };
+
+        this.listMediaSessions((err, res) => {
+            if (err || !res || !Array.isArray(res.mediaSessionList) || res.mediaSessionList.length === 0) {
+                return executeLegacyCommand();
+            }
+
+            const session = res.mediaSessionList.find(s =>
+                s.endpointList && s.endpointList.some(ep => ep.id && ep.id.deviceSerialNumber === dev.serialNumber)
+            ) || res.mediaSessionList[0];
+
+            if (!session || !session.taskSessionId) {
+                return executeLegacyCommand();
+            }
+
+            const targetEndpoint = (session.endpointList && session.endpointList[0]) || {
+                id: {
+                    deviceSerialNumber: dev.serialNumber,
+                    deviceType: dev.deviceType,
+                    __type: 'NPEndpointIdentifier:http://internal.amazon.com/coral/com.amazon.dee.web.coral.model/'
+                },
+                __type: 'NPSingletonEndpoint:http://internal.amazon.com/coral/com.amazon.dee.web.coral.model/'
+            };
+
+            const flags = {
+                method: 'POST',
+                data: JSON.stringify({
+                    taskSessionId: session.taskSessionId,
+                    command: {
+                        type: commandType
+                    },
+                    controllerEndpoint: targetEndpoint
+                })
+            };
+
+            if (this.endpoints && this.endpoints.alexaApiUrl) {
+                flags.host = this.endpoints.alexaApiUrl.replace(/^https?:\/\//, '');
+            }
+
+            return this.httpsGet('/api/np/control-media-session', (callErr, callRes) => {
+                if (callErr) {
+                    return executeLegacyCommand();
+                }
+                callback && callback(null, callRes);
+            }, flags);
+        });
+    }
+
     sendCommand(serialOrName, command, value, callback) {
         return this.sendMessage(serialOrName, command, value, callback);
     }
@@ -2652,9 +2797,11 @@ class AlexaRemote extends EventEmitter {
         const commandObj = { contentFocusClientId: null };
         switch (command) {
             case 'play':
+            case 'resume':
             case 'pause':
             case 'next':
             case 'previous':
+                return this.sendMediaControlCommand(dev, command, callback);
             case 'forward':
             case 'rewind':
                 commandObj.type = `${command.substr(0, 1).toUpperCase() + command.substr(1)}Command`;
