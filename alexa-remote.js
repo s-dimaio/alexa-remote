@@ -783,6 +783,10 @@ class AlexaRemote extends EventEmitter {
                         isMuted: payload.isMuted,
                         updated: Date.now()
                     };
+                    const devVol = this.find(payload.dopplerId.deviceSerialNumber);
+                    if (devVol) {
+                        devVol.volume = payload.volumeSetting;
+                    }
 
                     this.emit('ws-volume-change', {
                         destinationUserId: payload.destinationUserId,
@@ -2658,32 +2662,61 @@ class AlexaRemote extends EventEmitter {
         if (!dev) return callback && callback(new Error('Unknown Device or Serial number'), null);
 
         const targetVolume = Math.max(0, Math.min(100, parseInt(volume, 10) || 0));
-        let currentVol = 0;
-        if (dev.volume !== undefined && dev.volume !== null) {
-            currentVol = parseInt(dev.volume, 10) || 0;
-        } else if (dev.volumeLevel !== undefined && dev.volumeLevel !== null) {
-            currentVol = parseInt(dev.volumeLevel, 10) || 0;
-        }
-        const amount = targetVolume - currentVol;
 
-        const flags = {
-            method: 'PUT',
-            data: JSON.stringify({
-                dsn: dev.serialNumber,
-                deviceType: dev.deviceType,
-                amount: amount,
-                volume: targetVolume,
-                muted: false,
-                synchronous: true
-            })
+        const executeSetVolume = (currentVol) => {
+            const amount = targetVolume - currentVol;
+            const flags = {
+                method: 'PUT',
+                data: JSON.stringify({
+                    dsn: dev.serialNumber,
+                    deviceType: dev.deviceType,
+                    amount: amount,
+                    volume: targetVolume,
+                    muted: false,
+                    synchronous: true
+                })
+            };
+
+            this.httpsGet(`/api/devices/${dev.deviceType}/${dev.serialNumber}/audio/v2/speakerVolume`, (err, res) => {
+                if (!err && res && typeof res.speakerVolume === 'number') {
+                    dev.volume = res.speakerVolume;
+                    if (this.lastVolumes) {
+                        this.lastVolumes[dev.serialNumber] = {
+                            volumeSetting: res.speakerVolume,
+                            isMuted: res.speakerMuted || false,
+                            updated: Date.now()
+                        };
+                    }
+                }
+                callback && callback(err, res);
+            }, flags);
         };
 
-        this.httpsGet(`/api/devices/${dev.deviceType}/${dev.serialNumber}/audio/v2/speakerVolume`, (err, res) => {
-            if (!err && res && typeof res.speakerVolume === 'number') {
-                dev.volume = res.speakerVolume;
+        let currentVol = null;
+        if (dev.volume !== undefined && dev.volume !== null) {
+            currentVol = parseInt(dev.volume, 10);
+        } else if (dev.volumeLevel !== undefined && dev.volumeLevel !== null) {
+            currentVol = parseInt(dev.volumeLevel, 10);
+        } else if (this.lastVolumes && this.lastVolumes[dev.serialNumber] && typeof this.lastVolumes[dev.serialNumber].volumeSetting === 'number') {
+            currentVol = parseInt(this.lastVolumes[dev.serialNumber].volumeSetting, 10);
+        }
+
+        if (currentVol !== null && !isNaN(currentVol)) {
+            return executeSetVolume(currentVol);
+        }
+
+        // Fallback: query current volume first if unknown to calculate exact relative delta
+        this.getAllDeviceVolumes((err, res) => {
+            let fetchedVol = 0;
+            if (!err && res && Array.isArray(res.volumes)) {
+                const volObj = res.volumes.find(v => v.dsn === dev.serialNumber);
+                if (volObj && typeof volObj.speakerVolume === 'number') {
+                    fetchedVol = volObj.speakerVolume;
+                    dev.volume = fetchedVol;
+                }
             }
-            callback && callback(err, res);
-        }, flags);
+            executeSetVolume(fetchedVol);
+        });
     }
 
     /**
