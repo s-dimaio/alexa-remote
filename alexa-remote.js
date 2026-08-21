@@ -1,7 +1,6 @@
 const https = require('https');
 const querystring = require('querystring');
 const os = require('os');
-const extend = require('extend');
 //const AlexaWsMqtt = require('./alexa-wsmqtt.js');
 const AlexaHttp2Push = require('./alexa-http2push.js');
 const { v1: uuidv1 } = require('uuid');
@@ -10,7 +9,7 @@ const fsPath = require('path');
 
 const EventEmitter = require('events');
 
-const officialUserAgent = 'PitanguiBridge/2.2.695641.0-[PLATFORM=Android][MANUFACTURER=samsung][RELEASE=12][BRAND=samsung][SDK=31][MODEL=SM-A125F]';
+const officialUserAgent = 'PitanguiBridge/2.2.698932.0-[PLATFORM=Android][MANUFACTURER=samsung][RELEASE=11][BRAND=samsung][SDK=30][MODEL=SM-J500FN]';
 
 function _00(val) {
     let s = val.toString();
@@ -190,13 +189,13 @@ class AlexaRemote extends EventEmitter {
             if (!this._options.userAgent) {
                 const platform = os.platform();
                 if (platform === 'win32') {
-                    this._options.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/103.0.0.0 Safari/537.36';
+                    this._options.userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
                 }
                 /*else if (platform === 'darwin') {
                     this._options.userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/57.0.2987.133 Safari/537.36';
                 }*/
                 else {
-                    this._options.userAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/103.0.0.0 Safari/537.36';
+                    this._options.userAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
                 }
             }
             if (this._options.apiUserAgentPostfix === undefined) {
@@ -417,7 +416,7 @@ class AlexaRemote extends EventEmitter {
                         }
                         else {
                             if (device.parentDeviceSerialNumber && processedSerialNumbers.includes(device.serialNumber)) return;
-                            device = extend(true, existingDevice, device);
+                            device = Object.assign(existingDevice, device);
                         }
                         processedSerialNumbers.push(device.serialNumber);
 
@@ -1161,6 +1160,8 @@ class AlexaRemote extends EventEmitter {
     getAuthApiBearerToken(callback) {
         if (!this.alexaCookie) this.alexaCookie = require('alexa-cookie2');
         const deviceAppName = (this._options.formerRegistrationData && this._options.formerRegistrationData.deviceAppName) || this.alexaCookie.getDeviceAppName(); // Use the App Name from last cookie response or use default one
+        const appVersion = this._options.softwareVersion || '130050002';
+        const sdkVersion = this._options.sdkVersion || '20260605N';
         this.httpsGet(true, `https://api.${this._options.amazonPage}/auth/token`, (err, res) => {
             if (err) {
                 this._options.logger && this._options.logger(`Alexa-Remote: Error getting auth token: ${err.message}`);
@@ -1173,9 +1174,10 @@ class AlexaRemote extends EventEmitter {
         }, {
             method: 'POST',
             headers: {
-                'Content-Type': 'application/x-www-form-urlencoded'
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'User-Agent': this._options.apiMapUserAgent || 'AmazonWebView/MAPClientLib/130050002/Android/11/SM-J500FN'
             },
-            data: `app_name=${encodeURIComponent(deviceAppName)}&app_version=2.2.556530.0&di.sdk.version=6.12.4&source_token=${encodeURIComponent(this.cookieData.refreshToken)}&package_name=com.amazon.echo&di.hw.version=iPhone&platform=iOS&requested_token_type=access_token&source_token_type=refresh_token&di.os.name=iOS&di.os.version=16.6&current_version=6.12.4&previous_version=6.12.4`
+            data: `app_name=${encodeURIComponent(deviceAppName)}&app_version=${appVersion}&di.sdk.version=${sdkVersion}&source_token=${encodeURIComponent(this.cookieData.refreshToken)}&requested_token_type=access_token&source_token_type=refresh_token&token_app_id=com.amazon.dee.app`
         });
     }
 
@@ -2701,22 +2703,11 @@ class AlexaRemote extends EventEmitter {
             currentVol = parseInt(this.lastVolumes[dev.serialNumber].volumeSetting, 10);
         }
 
-        if (currentVol !== null && !isNaN(currentVol)) {
-            return executeSetVolume(currentVol);
+        if (currentVol === null || isNaN(currentVol)) {
+            currentVol = targetVolume;
         }
 
-        // Fallback: query current volume first if unknown to calculate exact relative delta
-        this.getAllDeviceVolumes((err, res) => {
-            let fetchedVol = 0;
-            if (!err && res && Array.isArray(res.volumes)) {
-                const volObj = res.volumes.find(v => v.dsn === dev.serialNumber);
-                if (volObj && typeof volObj.speakerVolume === 'number') {
-                    fetchedVol = volObj.speakerVolume;
-                    dev.volume = fetchedVol;
-                }
-            }
-            executeSetVolume(fetchedVol);
-        });
+        executeSetVolume(currentVol);
     }
 
     /**
