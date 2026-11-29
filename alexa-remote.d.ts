@@ -537,6 +537,13 @@ declare module "alexa-remote2" {
 
         find(serialOrName: SerialOrName): SerialOrName | null;
 
+        setDeviceVolume(
+            serialOrName: SerialOrName,
+            volume: number | string,
+            mutedOrCallback?: boolean | CallbackWithErrorAndBody,
+            callback?: CallbackWithErrorAndBody
+        ): void;
+
         setAlarmVolume(
             serialOrName: SerialOrName,
             volume: number,

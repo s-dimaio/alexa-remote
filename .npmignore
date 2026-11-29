@@ -8,3 +8,5 @@ package-lock.json
 .gitattributes
 .travis.yml
 appveyor.yml
+AI_PROJECT_HANDBOOK.md
+/sources

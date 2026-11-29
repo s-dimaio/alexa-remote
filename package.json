@@ -1,6 +1,6 @@
 {
   "name": "alexa-remote2",
-  "version": "8.1.0",
+  "version": "8.2.0",
   "description": "Remote Control for amazon echo devices",
   "author": {
     "name": "Apollon77",
@@ -29,7 +29,7 @@
     "layla.amazon.de"
   ],
   "dependencies": {
-    "alexa-cookie2": "^5.0.5",
+    "alexa-cookie2": "git+https://github.com/s-dimaio/alexa-cookie.git",
     "https": "^1.0.0",
     "querystring": "^0.2.1",
     "ws": "^8.21.0",

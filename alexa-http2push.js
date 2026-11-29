@@ -51,7 +51,7 @@ class AlexaHttp2Push extends EventEmitter {
         }
 
         // Far East (FE) Region
-        if (['amazon.co.jp', 'amazon.com.au', 'amazon.com.in', 'amazon.co.nz'].includes(page)) {
+        if (['amazon.co.jp', 'amazon.com.au', 'amazon.co.nz'].includes(page)) {
             return `fe-bob-dispatch-prod-alexa.${page}`;
         }
 

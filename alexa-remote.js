@@ -129,6 +129,8 @@ class AlexaRemote extends EventEmitter {
         this.lastVolumes = {};
         this.lastEqualizer = {};
         this.lastPushedActivity = {};
+        this.lastWakePushed = {};
+        this.lastPushedRecordKeys = [];
 
         this.activityUpdateQueue = [];
         this.activityUpdateNotFoundCounter = 0;
@@ -177,10 +179,15 @@ class AlexaRemote extends EventEmitter {
             this.cookie = null;
             return;
         }
+        this._options = this._options || {};
         this._options.csrf = this.csrf;
         this._options.cookie = this.cookie;
         this.macDms = this._options.macDms = this._options.macDms || (this.cookieData && this.cookieData.macDms);
-        this.emit('cookie', this.cookie, this.csrf, this.macDms);
+        if (this._lastEmittedCookie !== this.cookie || this._lastEmittedCsrf !== this.csrf) {
+            this._lastEmittedCookie = this.cookie;
+            this._lastEmittedCsrf = this.csrf;
+            this.emit('cookie', this.cookie, this.csrf, this.macDms);
+        }
     }
 
     init(cookie, callback) {
@@ -328,7 +335,13 @@ class AlexaRemote extends EventEmitter {
             this.initDeviceState(() =>
                 this.initWakewords(() =>
                     this.initBluetoothState(() =>
-                        this.initNotifications(callback)
+                        this.initNotifications(() => {
+                            if (this._options.autoQueryActivityOnTrigger) {
+                                this.prefetchActivityCsrf(() => callback && callback());
+                            } else {
+                                callback && callback();
+                            }
+                        })
                     )
                 )
             );
@@ -553,11 +566,40 @@ class AlexaRemote extends EventEmitter {
         return this.initPushConnection();
     }
 
+    /**
+     * Emits an instant ws-device-wake event for Level 1 wake identification with debounce.
+     *
+     * @private
+     * @method _emitDeviceWake
+     * @param {string} deviceSerialNumber - Device serial number (mandatory).
+     * @param {string} [deviceType] - Device type identifier (optional).
+     * @param {string} [destinationUserId] - Customer ID associated with the interaction (optional).
+     * @returns {void}
+     * @example
+     * this._emitDeviceWake('G090XG09948232KQ', 'A1RABVCI4QCIKC', 'A2K2PM2ME3GRHJ');
+     */
+    _emitDeviceWake(deviceSerialNumber, deviceType, destinationUserId) {
+        if (!deviceSerialNumber) return;
+        this.lastWakePushed = this.lastWakePushed || {};
+        const now = Date.now();
+        if (this.lastWakePushed[deviceSerialNumber] && (now - this.lastWakePushed[deviceSerialNumber] < 1500)) {
+            return;
+        }
+        this.lastWakePushed[deviceSerialNumber] = now;
+        this._options.logger && this._options.logger(`Alexa-Remote: ws-device-wake emitted for ${deviceSerialNumber}`);
+        this.emit('ws-device-wake', {
+            deviceSerialNumber: deviceSerialNumber,
+            deviceType: deviceType || null,
+            destinationUserId: destinationUserId || null,
+            timestamp: now
+        });
+    }
+
     simulateActivity(deviceSerialNumber, destinationUserId) {
         if (!this._options.autoQueryActivityOnTrigger) return;
         if (this.activityUpdateTimeout && this.activityUpdateQueue.some(entry => entry.deviceSerialNumber === deviceSerialNumber && entry.destinationUserId === destinationUserId)) return;
 
-        this._options.logger && this._options.logger(`Alexa-Remote: Simulate activity for ${deviceSerialNumber} with destinationUserId ${destinationUserId} ... fetch in 3s`);
+        this._options.logger && this._options.logger(`Alexa-Remote: Simulate activity for ${deviceSerialNumber} with destinationUserId ${destinationUserId} ... fetch in 1.5s`);
 
         if (this.activityUpdateTimeout) {
             clearTimeout(this.activityUpdateTimeout);
@@ -566,12 +608,13 @@ class AlexaRemote extends EventEmitter {
         this.activityUpdateQueue.push({
             deviceSerialNumber: deviceSerialNumber,
             destinationUserId: destinationUserId,
-            activityTimestamp: Date.now()
+            activityTimestamp: Date.now(),
+            notFoundCount: 0
         });
         this.activityUpdateTimeout = setTimeout(() => {
             this.activityUpdateTimeout = null;
             this.getPushedActivities();
-        }, 4000);
+        }, 1500);
     }
 
     initPushConnection() {
@@ -764,17 +807,13 @@ class AlexaRemote extends EventEmitter {
                         'volumeSetting': 50
                     }
                     */
+                    // Only treat PUSH_VOLUME_CHANGE as an interaction trigger when paired with a recent equalizer push;
+                    // standalone unchanged PUSH_VOLUME_CHANGE messages are periodic device telemetry/heartbeats.
                     if (
-                        !this.lastVolumes[payload.dopplerId.deviceSerialNumber] ||
-                        (
-                            this.lastVolumes[payload.dopplerId.deviceSerialNumber].volumeSetting === payload.volumeSetting &&
-                            this.lastVolumes[payload.dopplerId.deviceSerialNumber].isMuted === payload.isMuted
-                        ) ||
-                        (
-                            this.lastEqualizer[payload.dopplerId.deviceSerialNumber] &&
-                            Math.abs(Date.now() - this.lastEqualizer[payload.dopplerId.deviceSerialNumber].updated) < 2000
-                        )
+                        this.lastEqualizer[payload.dopplerId.deviceSerialNumber] &&
+                        Math.abs(Date.now() - this.lastEqualizer[payload.dopplerId.deviceSerialNumber].updated) < 2000
                     ) {
+                        this._emitDeviceWake(payload.dopplerId.deviceSerialNumber, payload.dopplerId.deviceType, payload.destinationUserId);
                         this.simulateActivity(payload.dopplerId.deviceSerialNumber, payload.destinationUserId);
                     }
                     this.lastVolumes[payload.dopplerId.deviceSerialNumber] = {
@@ -807,6 +846,11 @@ class AlexaRemote extends EventEmitter {
                         'deviceComponent': 'com.amazon.dee.device.capability.audioplayer.AudioPlayer'
                     }
                     */
+                    if (payload && payload.dopplerId && payload.dopplerId.deviceSerialNumber) {
+                        this._emitDeviceWake(payload.dopplerId.deviceSerialNumber, payload.dopplerId.deviceType, payload.destinationUserId);
+                        this.simulateActivity(payload.dopplerId.deviceSerialNumber, payload.destinationUserId);
+                    }
+
                     this.emit('ws-content-focus-change', {
                         destinationUserId: payload.destinationUserId,
                         deviceSerialNumber: payload.dopplerId.deviceSerialNumber,
@@ -827,18 +871,13 @@ class AlexaRemote extends EventEmitter {
                         'midrange': 0
                     }
                     */
+                    // Only treat PUSH_EQUALIZER_STATE_CHANGE as an interaction trigger when paired with a recent volume push;
+                    // standalone equalizer pushes do not reliably indicate a voice wake.
                     if (
-                        !this.lastEqualizer[payload.dopplerId.deviceSerialNumber] ||
-                        (
-                            this.lastEqualizer[payload.dopplerId.deviceSerialNumber].bass === payload.bass &&
-                            this.lastEqualizer[payload.dopplerId.deviceSerialNumber].treble === payload.treble &&
-                            this.lastEqualizer[payload.dopplerId.deviceSerialNumber].midrange === payload.midrange
-                        ) ||
-                        (
-                            this.lastVolumes[payload.dopplerId.deviceSerialNumber] &&
-                            Math.abs(Date.now() - this.lastVolumes[payload.dopplerId.deviceSerialNumber].updated) < 2000
-                        )
+                        this.lastVolumes[payload.dopplerId.deviceSerialNumber] &&
+                        Math.abs(Date.now() - this.lastVolumes[payload.dopplerId.deviceSerialNumber].updated) < 2000
                     ) {
+                        this._emitDeviceWake(payload.dopplerId.deviceSerialNumber, payload.dopplerId.deviceType, payload.destinationUserId);
                         this.simulateActivity(payload.dopplerId.deviceSerialNumber, payload.destinationUserId);
                     }
                     this.lastEqualizer[payload.dopplerId.deviceSerialNumber] = {
@@ -1055,7 +1094,21 @@ class AlexaRemote extends EventEmitter {
             startTime: earliestActionDate - 60000,
         }, (err, res) => {
             this.activityUpdateRunning = false;
-            if (!res || (err && err.message.includes('no body'))) {
+            if (err && (!err.message || !err.message.includes('no body'))) {
+                const errText = this._formatError(err);
+                this._options.logger && this._options.logger(`Alexa-Remote: Error querying customer history records: ${errText}`);
+                const isTransportError = Boolean(
+                    err.name === 'AggregateError' ||
+                    ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE'].includes(err.code) ||
+                    (typeof err.message === 'string' && /^(Timeout|Connection Closed)$/i.test(err.message))
+                );
+                if (!isTransportError) {
+                    this.activityCsrfToken = null;
+                    this.activityCsrfTokenExpiry = null;
+                }
+                err = null;
+                res = [];
+            } else if (!res || (err && err.message.includes('no body'))) {
                 err = null;
                 res = [];
             }
@@ -1064,15 +1117,21 @@ class AlexaRemote extends EventEmitter {
                 this._options.logger && this._options.logger(`Alexa-Remote: Activity data ${JSON.stringify(res)}`); // TODO REMOVE
 
                 let lastFoundQueueIndex = -1;
+                const completedEntries = new Set();
+                const resolvedByUser = [];
                 this.activityUpdateQueue.forEach((entry, queueIndex) => {
                     if (entry.key) { // deprecated
                         const found = res.findIndex(activity => activity.data.recordKey.endsWith(`#${entry.key.entryId}`) && activity.data.customerId === entry.key.registeredUserId);
 
                         if (found === -1) {
+                            entry.notFoundCount = (entry.notFoundCount || 0) + 1;
                             this._options.logger && this._options.logger(`Alexa-Remote: Activity for id ${entry.key.entryId} not found`);
+                            if (entry.notFoundCount > 1) {
+                                completedEntries.add(entry);
+                            }
                         } else {
                             lastFoundQueueIndex = queueIndex;
-                            this.activityUpdateQueue.splice(0, lastFoundQueueIndex + 1);
+                            completedEntries.add(entry);
                             const activity = res.splice(found, 1)[0];
                             this._options.logger && this._options.logger(`Alexa-Remote: Activity found entry ${found} for Activity ID ${entry.key.entryId}`);
                             activity.destinationUserId = entry.destinationUserId;
@@ -1083,19 +1142,49 @@ class AlexaRemote extends EventEmitter {
                         const found = res.filter(activity => activity.data.recordKey.endsWith(`#${entry.deviceSerialNumber}`) && activity.data.customerId === entry.destinationUserId && activity.creationTimestamp >= entry.activityTimestamp - 10000 && activity.creationTimestamp > lastPushedActivity); // Only if current stuff is found
 
                         if (found.length === 0) {
+                            entry.notFoundCount = (entry.notFoundCount || 0) + 1;
+                            const maxRetries = entry.hasWakeWord ? 6 : 1;
                             this._options.logger && this._options.logger(`Alexa-Remote: Activity for device ${entry.deviceSerialNumber} not found`);
+                            if (entry.notFoundCount > maxRetries) {
+                                this._options.logger && this._options.logger(`Alexa-Remote: Reset expected activity for ${entry.deviceSerialNumber} after ${entry.notFoundCount} tries`);
+                                completedEntries.add(entry);
+                            } else if (entry.hasWakeWord && lastFoundQueueIndex === -1) {
+                                lastFoundQueueIndex = -2;
+                            }
                         } else {
                             let foundSomething = false;
+                            let foundTerminalResponse = false;
                             found.forEach((activity, index) => {
-                                if (activity.data.utteranceType === 'WAKE_WORD_ONLY' && index === 0 && this.activityUpdateNotFoundCounter > 0 && found.length > 1) return;
-                                this._options.logger && this._options.logger(`Alexa-Remote: Activity (ts=${activity.creationTimestamp}) found for device ${entry.deviceSerialNumber}`);
+                                if (activity.data.utteranceType === 'WAKE_WORD_ONLY') {
+                                    entry.hasWakeWord = true;
+                                }
+                                const recordKey = activity.data && activity.data.recordKey;
+                                if (recordKey) {
+                                    this.lastPushedRecordKeys = this.lastPushedRecordKeys || [];
+                                    if (this.lastPushedRecordKeys.includes(recordKey)) {
+                                        this._options.logger && this._options.logger(`Alexa-Remote: Duplicate activity for recordKey ${recordKey} ignored`);
+                                        return;
+                                    }
+                                    this.lastPushedRecordKeys.push(recordKey);
+                                    if (this.lastPushedRecordKeys.length > 100) {
+                                        this.lastPushedRecordKeys.shift();
+                                    }
+                                }
+                                if (activity.data.utteranceType === 'WAKE_WORD_ONLY' && index === 0 && (entry.notFoundCount > 0 || this.activityUpdateNotFoundCounter > 0) && found.length > 1) return;
+                                this._options.logger && this._options.logger(`Alexa-Remote: Activity (ts=${activity.creationTimestamp}, type=${activity.data.utteranceType}) found for device ${entry.deviceSerialNumber}`);
                                 activity.destinationUserId = entry.destinationUserId;
                                 this.emit('ws-device-activity', activity);
-                                if (activity.data.utteranceType !== 'WAKE_WORD_ONLY') {
+                                if (activity.data.utteranceType === 'ROUTINES_3P') {
+                                    // Routine/TTS playback records (e.g. a prior Alexa.Speak) must not terminate polling while awaiting a voice utterance
+                                    this._options.logger && this._options.logger(`Alexa-Remote: Ignoring non-terminal ${activity.data.utteranceType} activity for queue completion on ${entry.deviceSerialNumber}`);
+                                } else if (activity.data.utteranceType !== 'WAKE_WORD_ONLY') {
                                     this.lastPushedActivity[entry.deviceSerialNumber] = activity.creationTimestamp;
                                     foundSomething = true;
+                                    if (activity.data.utteranceType !== 'ASR_TIMEOUT' && activity.data.utteranceType !== 'DISCARDED_NON_DEVICE_DIRECTED_INTENT') {
+                                        foundTerminalResponse = true;
+                                    }
                                 } else {
-                                    this._options.logger && this._options.logger(`Alexa-Remote: Only Wakeword activity for device ${entry.deviceSerialNumber} found. try again in 2,5s`);
+                                    this._options.logger && this._options.logger(`Alexa-Remote: Only Wakeword activity for device ${entry.deviceSerialNumber} found. try again in 0.8s`);
                                     if (!foundSomething) {
                                         lastFoundQueueIndex = -2;
                                     }
@@ -1103,25 +1192,51 @@ class AlexaRemote extends EventEmitter {
                             });
                             if (foundSomething) {
                                 lastFoundQueueIndex = queueIndex;
-                                this.activityUpdateQueue.splice(queueIndex, 1);
+                                completedEntries.add(entry);
+                                if (foundTerminalResponse) {
+                                    resolvedByUser.push({
+                                        deviceSerialNumber: entry.deviceSerialNumber,
+                                        destinationUserId: entry.destinationUserId,
+                                        activityTimestamp: entry.activityTimestamp
+                                    });
+                                }
+                            } else {
+                                entry.notFoundCount = (entry.notFoundCount || 0) + 1;
+                                const maxRetries = entry.hasWakeWord ? 6 : 1;
+                                if (entry.notFoundCount > maxRetries) {
+                                    this._options.logger && this._options.logger(`Alexa-Remote: Reset expected activity for ${entry.deviceSerialNumber} after ${entry.notFoundCount} tries`);
+                                    completedEntries.add(entry);
+                                } else if (entry.hasWakeWord && lastFoundQueueIndex === -1) {
+                                    lastFoundQueueIndex = -2;
+                                }
                             }
                         }
                     }
                 });
-
-                if (lastFoundQueueIndex < 0) {
-                    this._options.logger && this._options.logger(`Alexa-Remote: No activities from stored ${this.activityUpdateQueue.length} entries found in queue (${this.activityUpdateNotFoundCounter})`);
-                    this.activityUpdateNotFoundCounter++;
-                    if (
-                        (lastFoundQueueIndex === -1 && this.activityUpdateNotFoundCounter > 2) || // 2 tries without wakeword
-                        (lastFoundQueueIndex === -2 && this.activityUpdateNotFoundCounter > 5) // 5 tries with wakeword
-                    ) {
-                        this._options.logger && this._options.logger('Alexa-Remote: Reset expected activities');
-                        this.activityUpdateQueue = [];
-                        this.activityUpdateNotFoundCounter = 0;
-                    }
+                if (resolvedByUser.length > 0) {
+                    this.activityUpdateQueue.forEach(entry => {
+                        if (completedEntries.has(entry) || !entry.deviceSerialNumber) return;
+                        const matchingPeer = resolvedByUser.find(resolved =>
+                            resolved.deviceSerialNumber !== entry.deviceSerialNumber &&
+                            resolved.destinationUserId === entry.destinationUserId &&
+                            Math.abs(entry.activityTimestamp - resolved.activityTimestamp) <= 1500
+                        );
+                        if (matchingPeer) {
+                            this._options.logger && this._options.logger(`Alexa-Remote: Cancelling co-woken sibling activity poll for ${entry.deviceSerialNumber} (handled by ${matchingPeer.deviceSerialNumber})`);
+                            completedEntries.add(entry);
+                        }
+                    });
                 }
-                else {
+                if (completedEntries.size > 0) {
+                    this.activityUpdateQueue = this.activityUpdateQueue.filter(entry => !completedEntries.has(entry));
+                }
+
+                if (this.activityUpdateQueue.length === 0) {
+                    this.activityUpdateNotFoundCounter = 0;
+                } else if (lastFoundQueueIndex < 0) {
+                    this.activityUpdateNotFoundCounter++;
+                    this._options.logger && this._options.logger(`Alexa-Remote: No terminal activities found for ${this.activityUpdateQueue.length} pending entries in queue (poll #${this.activityUpdateNotFoundCounter})`);
+                } else {
                     this.activityUpdateNotFoundCounter = 0;
                     this._options.logger && this._options.logger(`Alexa-Remote: ${this.activityUpdateQueue.length} entries left in activity queue`);
                 }
@@ -1131,7 +1246,7 @@ class AlexaRemote extends EventEmitter {
                 this.activityUpdateTimeout = setTimeout(() => {
                     this.activityUpdateTimeout = null;
                     this.getPushedActivities();
-                }, 4000);
+                }, 800);
             }
 
         });
@@ -1271,7 +1386,33 @@ class AlexaRemote extends EventEmitter {
         return this.httpsGetCall(path,callback, flags);
     }
 
+    /**
+     * Formats an Error or AggregateError into a readable diagnostic string including inner error codes.
+     *
+     * @private
+     * @method _formatError
+     * @param {Error|AggregateError|string|null} err - Error object or value to format (mandatory).
+     * @returns {string} Human-readable error summary.
+     * @example
+     * const msg = this._formatError(new AggregateError([new Error('ETIMEDOUT')]));
+     */
+    _formatError(err) {
+        if (!err) return 'Unknown error';
+        if (typeof err === 'string') return err;
+        if (err.name === 'AggregateError' && Array.isArray(err.errors) && err.errors.length > 0) {
+            const inner = err.errors
+                .map(e => (e && (e.code || e.message)) ? `${e.code ? `${e.code}: ` : ''}${e.message || ''}`.trim() : String(e))
+                .filter(Boolean);
+            return inner.length > 0 ? `AggregateError (${inner.join('; ')})` : 'AggregateError';
+        }
+        if (err.code && err.message && !err.message.includes(err.code)) {
+            return `${err.code}: ${err.message}`;
+        }
+        return err.message || err.code || err.name || String(err);
+    }
+
     httpsGetCall(path, callback, flags = {}) {
+        const originalPath = path;
         const handleResponse = (err, res, body) => {
             if (!err && typeof res.statusCode === 'number' && res.statusCode === 401) {
                 this._options.logger && this._options.logger('Alexa-Remote: Response: 401 Unauthorized');
@@ -1343,6 +1484,7 @@ class AlexaRemote extends EventEmitter {
             path: '',
             method: 'GET',
             timeout: flags.timeout || 10000,
+            autoSelectFamilyAttemptTimeout: flags.autoSelectFamilyAttemptTimeout || 1500,
             headers: {
                 'User-Agent': `${officialUserAgent} ${this._options.apiUserAgentPostfix || ''}`.trim(),
                 'Content-Type': 'application/json; charset=utf-8',
@@ -1358,6 +1500,10 @@ class AlexaRemote extends EventEmitter {
                 'Accept-Encoding': 'gzip, deflate'
             }
         };
+
+        if (flags.family) {
+            options.family = flags.family;
+        }
 
         if (flags.cleanHeader) {
             delete options.headers.Referer;
@@ -1453,7 +1599,15 @@ class AlexaRemote extends EventEmitter {
         }
 
         req.on('error', (e) => {
-            this._options.logger && this._options.logger(`Alexa-Remote: Response: Error: ${e}`);
+            const errText = this._formatError(e);
+            this._options.logger && this._options.logger(`Alexa-Remote: Response: Error: ${errText}`);
+            if (!responseReceived && e && e.name === 'AggregateError' && !flags.isFamily4Retry && !flags.family && typeof callback === 'function') {
+                const retryCb = callback;
+                callback = null;
+                this._options.logger && this._options.logger('Alexa-Remote: AggregateError on dual-stack connect, retrying over IPv4...');
+                const retryFlags = Object.assign({}, flags, { family: 4, isFamily4Retry: true });
+                return this.httpsGetCall(originalPath, retryCb, retryFlags);
+            }
             if (!responseReceived && typeof callback === 'function'/* && callback.length >= 2*/) {
                 callback (e, null);
                 callback = null;
@@ -2488,6 +2642,84 @@ class AlexaRemote extends EventEmitter {
         );
     }
 
+    /**
+     * Pre-fetches and caches the anti-csrftoken-a2z token for customer activity queries.
+     * Prefers the lightweight `/alexa-privacy/apd/csrf-token` plain-text endpoint and
+     * falls back to scraping the HTML activity page if needed.
+     *
+     * @public
+     * @method prefetchActivityCsrf
+     * @param {Function} [callback] - Callback receiving (err, token) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.prefetchActivityCsrf((err, token) => {
+     *   if (!err) console.log('CSRF token cached:', token);
+     * });
+     */
+    prefetchActivityCsrf(callback) {
+        if (this.activityCsrfToken && this.activityCsrfTokenExpiry > Date.now()) {
+            return callback && callback(null, this.activityCsrfToken);
+        }
+
+        const csrfEndpointUrl = `https://www.${this._options.amazonPage}/alexa-privacy/apd/csrf-token`;
+        const csrfPageUrl = `https://www.${this._options.amazonPage}/alexa-privacy/apd/activity?disableGlobalNav=true&ref=activityHistory`;
+
+        this.httpsGet(csrfEndpointUrl, (err, result) => {
+            const token = (!err && typeof result === 'string') ? result.trim() : '';
+            // Ensure response is a single plain-text token and not an HTML redirect/login page
+            if (token && token.length < 256 && !token.includes('<') && !/\s/.test(token)) {
+                this.activityCsrfToken = token;
+                this.activityCsrfTokenExpiry = Date.now() + 2 * 60 * 60 * 1000;
+                this.activityCsrfTokenReferer = csrfPageUrl;
+                this._options.logger && this._options.logger('Alexa-Remote: Prefetched activity CSRF token successfully via /csrf-token endpoint');
+                return callback && callback(null, this.activityCsrfToken);
+            }
+
+            this._options.logger && this._options.logger(`Alexa-Remote: Lightweight CSRF endpoint unavailable (${err ? this._formatError(err) : 'invalid body'}), falling back to HTML page`);
+            this._prefetchActivityCsrfFromHtml(csrfPageUrl, callback);
+        }, {
+            handleAsText: true,
+            headers: {
+                'Accept': 'text/plain, text/html, */*'
+            }
+        });
+    }
+
+    /**
+     * Fallback helper that scrapes the anti-csrftoken-a2z token from the Alexa privacy HTML page.
+     *
+     * @private
+     * @method _prefetchActivityCsrfFromHtml
+     * @param {string} csrfPageUrl - Full URL of the Alexa privacy activity HTML page (mandatory).
+     * @param {Function} [callback] - Callback receiving (err, token) (optional).
+     * @returns {void}
+     * @example
+     * this._prefetchActivityCsrfFromHtml('https://www.amazon.it/alexa-privacy/apd/activity', (err, token) => {
+     *   if (!err) console.log('Fallback token:', token);
+     * });
+     */
+    _prefetchActivityCsrfFromHtml(csrfPageUrl, callback) {
+        this.httpsGet(csrfPageUrl, (err, result) => {
+            if (err || !result) {
+                this._options.logger && this._options.logger(`Alexa-Remote: Failed to prefetch activity CSRF: ${this._formatError(err)}`);
+                return callback && callback(err || new Error('Empty CSRF response'));
+            }
+
+            const regex = /meta name="csrf-token" content="([^"]+)"/g;
+            const csrfTokenRes = regex.exec(result);
+            if (csrfTokenRes && csrfTokenRes[1]) {
+                this.activityCsrfToken = csrfTokenRes[1];
+                this.activityCsrfTokenExpiry = Date.now() + 2 * 60 * 60 * 1000;
+                this.activityCsrfTokenReferer = csrfPageUrl;
+                this._options.logger && this._options.logger('Alexa-Remote: Prefetched activity CSRF token successfully via HTML fallback');
+                return callback && callback(null, this.activityCsrfToken);
+            }
+            return callback && callback(new Error('CSRF Page has no token'));
+        }, {
+            handleAsText: true
+        });
+    }
+
     getCustomerHistoryRecords(options, callback) {
         if (typeof options === 'function') {
             callback = options;
@@ -2501,23 +2733,9 @@ class AlexaRemote extends EventEmitter {
             return this._getCustomerHistoryRecords(options, callback);
         }
 
-        const csrfPageUrl = `https://www.${this._options.amazonPage}/alexa-privacy/apd/activity?disableGlobalNav=true&ref=activityHistory`; // disableGlobalNav=true&locale=de-DE
-        this.httpsGet(csrfPageUrl, (err, result) => {
-            if (err || !result) return callback && callback(err, result);
-
-            const regex = /meta name="csrf-token" content="([^"]+)"/g;
-            const csrfTokenRes = regex.exec(result);
-            if (csrfTokenRes && csrfTokenRes[1]) {
-                this.activityCsrfToken = csrfTokenRes[1];
-                this.activityCsrfTokenExpiry = Date.now() + 2 * 60 * 60 * 1000;
-                this.activityCsrfTokenReferer = csrfPageUrl;
-
-                this._getCustomerHistoryRecords(options, callback);
-            } else {
-                return callback/*.length >= 2*/ && callback(new Error('CSRF Page has no token'), result);
-            }
-        }, {
-            handleAsText: true
+        this.prefetchActivityCsrf((err) => {
+            if (err) return callback && callback(err);
+            this._getCustomerHistoryRecords(options, callback);
         });
     }
 
@@ -2647,21 +2865,35 @@ class AlexaRemote extends EventEmitter {
 
     /**
      * Sets the speaker volume level for a specific Echo device using the modern v2 audio API.
+     * Supports optional muting/unmuting of the speaker.
      *
      * @public
      * @method setDeviceVolume
      * @param {string|object} serialOrName - The device serial number, device object, or friendly name (mandatory).
      * @param {number|string} volume - Target volume level between 0 and 100 (mandatory).
+     * @param {boolean|Function} [mutedOrCallback] - Whether the device should be muted (optional, boolean), or callback if omitted.
      * @param {Function} [callback] - Callback function receiving (err, responseData) (optional).
      * @returns {void}
      * @example
      * alexaRemote.setDeviceVolume('Echo Test', 25, (err, res) => {
      *   if (!err) console.log('Volume set to:', res.speakerVolume);
      * });
+     * @example
+     * alexaRemote.setDeviceVolume('Echo Test', 0, true, (err, res) => {
+     *   if (!err) console.log('Muted speaker at volume 0');
+     * });
      */
-    setDeviceVolume(serialOrName, volume, callback) {
+    setDeviceVolume(serialOrName, volume, mutedOrCallback, callback) {
+        let isMuted = false;
+        let cb = callback;
+        if (typeof mutedOrCallback === 'function') {
+            cb = mutedOrCallback;
+        } else if (typeof mutedOrCallback === 'boolean') {
+            isMuted = mutedOrCallback;
+        }
+
         const dev = this.find(serialOrName);
-        if (!dev) return callback && callback(new Error('Unknown Device or Serial number'), null);
+        if (!dev) return cb && cb(new Error('Unknown Device or Serial number'), null);
 
         const targetVolume = Math.max(0, Math.min(100, parseInt(volume, 10) || 0));
 
@@ -2674,7 +2906,7 @@ class AlexaRemote extends EventEmitter {
                     deviceType: dev.deviceType,
                     amount: amount,
                     volume: targetVolume,
-                    muted: false,
+                    muted: isMuted,
                     synchronous: true
                 })
             };
@@ -2690,7 +2922,7 @@ class AlexaRemote extends EventEmitter {
                         };
                     }
                 }
-                callback && callback(err, res);
+                cb && cb(err, res);
             }, flags);
         };
 
