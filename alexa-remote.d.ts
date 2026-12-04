@@ -1,4 +1,4 @@
-declare module "alexa-remote2" {
+declare module "@s-dimaio/alexa-remote" {
     export type InitOptions =
         | string
         | Partial<{

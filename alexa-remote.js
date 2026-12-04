@@ -574,11 +574,12 @@ class AlexaRemote extends EventEmitter {
      * @param {string} deviceSerialNumber - Device serial number (mandatory).
      * @param {string} [deviceType] - Device type identifier (optional).
      * @param {string} [destinationUserId] - Customer ID associated with the interaction (optional).
+     * @param {string} [source='unknown'] - Internal directive source triggering wake detection (optional).
      * @returns {void}
      * @example
-     * this._emitDeviceWake('G090XG09948232KQ', 'A1RABVCI4QCIKC', 'A2K2PM2ME3GRHJ');
+     * this._emitDeviceWake('G090XG09948232KQ', 'A1RABVCI4QCIKC', 'A2K2PM2ME3GRHJ', 'focus_change');
      */
-    _emitDeviceWake(deviceSerialNumber, deviceType, destinationUserId) {
+    _emitDeviceWake(deviceSerialNumber, deviceType, destinationUserId, source = 'unknown') {
         if (!deviceSerialNumber) return;
         this.lastWakePushed = this.lastWakePushed || {};
         const now = Date.now();
@@ -586,7 +587,7 @@ class AlexaRemote extends EventEmitter {
             return;
         }
         this.lastWakePushed[deviceSerialNumber] = now;
-        this._options.logger && this._options.logger(`Alexa-Remote: ws-device-wake emitted for ${deviceSerialNumber}`);
+        this._options.logger && this._options.logger(`Alexa-Remote: ws-device-wake emitted for ${deviceSerialNumber} (source=${source})`);
         this.emit('ws-device-wake', {
             deviceSerialNumber: deviceSerialNumber,
             deviceType: deviceType || null,
@@ -658,10 +659,12 @@ class AlexaRemote extends EventEmitter {
             this.emit('ws-connect');
         });
         this.alexahttp2Push.on('unknown', (incomingMsg) => {
+            this._options.logger && this._options.logger(
+                `Alexa-Remote: Push unknown frame type=${typeof incomingMsg} len=${incomingMsg ? String(incomingMsg).length : 0}`
+            );
             this.emit('ws-unknown-message', incomingMsg);
         });
         this.alexahttp2Push.on('command', (command, payload) => {
-
             this.emit('command', { 'command': command, 'payload': payload });
 
             switch(command) {
@@ -807,19 +810,26 @@ class AlexaRemote extends EventEmitter {
                         'volumeSetting': 50
                     }
                     */
-                    // Only treat PUSH_VOLUME_CHANGE as an interaction trigger when paired with a recent equalizer push;
+                    // Only treat PUSH_VOLUME_CHANGE as an interaction trigger when paired with a recent unconsumed equalizer push;
                     // standalone unchanged PUSH_VOLUME_CHANGE messages are periodic device telemetry/heartbeats.
+                    const volSerial = payload.dopplerId.deviceSerialNumber;
+                    const volNow = Date.now();
+                    let volWakeMatched = false;
                     if (
-                        this.lastEqualizer[payload.dopplerId.deviceSerialNumber] &&
-                        Math.abs(Date.now() - this.lastEqualizer[payload.dopplerId.deviceSerialNumber].updated) < 2000
+                        this.lastEqualizer[volSerial] &&
+                        !this.lastEqualizer[volSerial].wakeConsumed &&
+                        Math.abs(volNow - this.lastEqualizer[volSerial].updated) < 500
                     ) {
-                        this._emitDeviceWake(payload.dopplerId.deviceSerialNumber, payload.dopplerId.deviceType, payload.destinationUserId);
-                        this.simulateActivity(payload.dopplerId.deviceSerialNumber, payload.destinationUserId);
+                        this.lastEqualizer[volSerial].wakeConsumed = true;
+                        volWakeMatched = true;
+                        this._emitDeviceWake(volSerial, payload.dopplerId.deviceType, payload.destinationUserId, 'volume+eq');
+                        this.simulateActivity(volSerial, payload.destinationUserId);
                     }
-                    this.lastVolumes[payload.dopplerId.deviceSerialNumber] = {
+                    this.lastVolumes[volSerial] = {
                         volumeSetting: payload.volumeSetting,
                         isMuted: payload.isMuted,
-                        updated: Date.now()
+                        updated: volNow,
+                        wakeConsumed: volWakeMatched
                     };
                     const devVol = this.find(payload.dopplerId.deviceSerialNumber);
                     if (devVol) {
@@ -847,7 +857,7 @@ class AlexaRemote extends EventEmitter {
                     }
                     */
                     if (payload && payload.dopplerId && payload.dopplerId.deviceSerialNumber) {
-                        this._emitDeviceWake(payload.dopplerId.deviceSerialNumber, payload.dopplerId.deviceType, payload.destinationUserId);
+                        this._emitDeviceWake(payload.dopplerId.deviceSerialNumber, payload.dopplerId.deviceType, payload.destinationUserId, 'focus_change');
                         this.simulateActivity(payload.dopplerId.deviceSerialNumber, payload.destinationUserId);
                     }
 
@@ -871,20 +881,27 @@ class AlexaRemote extends EventEmitter {
                         'midrange': 0
                     }
                     */
-                    // Only treat PUSH_EQUALIZER_STATE_CHANGE as an interaction trigger when paired with a recent volume push;
+                    // Only treat PUSH_EQUALIZER_STATE_CHANGE as an interaction trigger when paired with a recent unconsumed volume push;
                     // standalone equalizer pushes do not reliably indicate a voice wake.
+                    const eqSerial = payload.dopplerId.deviceSerialNumber;
+                    const eqNow = Date.now();
+                    let eqWakeMatched = false;
                     if (
-                        this.lastVolumes[payload.dopplerId.deviceSerialNumber] &&
-                        Math.abs(Date.now() - this.lastVolumes[payload.dopplerId.deviceSerialNumber].updated) < 2000
+                        this.lastVolumes[eqSerial] &&
+                        !this.lastVolumes[eqSerial].wakeConsumed &&
+                        Math.abs(eqNow - this.lastVolumes[eqSerial].updated) < 500
                     ) {
-                        this._emitDeviceWake(payload.dopplerId.deviceSerialNumber, payload.dopplerId.deviceType, payload.destinationUserId);
-                        this.simulateActivity(payload.dopplerId.deviceSerialNumber, payload.destinationUserId);
+                        this.lastVolumes[eqSerial].wakeConsumed = true;
+                        eqWakeMatched = true;
+                        this._emitDeviceWake(eqSerial, payload.dopplerId.deviceType, payload.destinationUserId, 'eq+volume');
+                        this.simulateActivity(eqSerial, payload.destinationUserId);
                     }
-                    this.lastEqualizer[payload.dopplerId.deviceSerialNumber] = {
+                    this.lastEqualizer[eqSerial] = {
                         bass: payload.bass,
                         treble: payload.treble,
                         midrange: payload.midrange,
-                        updated: Date.now()
+                        updated: eqNow,
+                        wakeConsumed: eqWakeMatched
                     };
 
                     this.emit('ws-equilizer-state-change', {
@@ -1072,6 +1089,8 @@ class AlexaRemote extends EventEmitter {
 
             }
 
+            const unmappedKeys = payload && typeof payload === 'object' ? Object.keys(payload).join(',') : typeof payload;
+            this._options.logger && this._options.logger(`Alexa-Remote: Unmapped push command=${command} keys=${unmappedKeys}`);
             this.emit('ws-unknown-command', command, payload);
         });
 
@@ -1154,6 +1173,7 @@ class AlexaRemote extends EventEmitter {
                         } else {
                             let foundSomething = false;
                             let foundTerminalResponse = false;
+                            let foundWakeWordOnly = false;
                             found.forEach((activity, index) => {
                                 if (activity.data.utteranceType === 'WAKE_WORD_ONLY') {
                                     entry.hasWakeWord = true;
@@ -1184,10 +1204,7 @@ class AlexaRemote extends EventEmitter {
                                         foundTerminalResponse = true;
                                     }
                                 } else {
-                                    this._options.logger && this._options.logger(`Alexa-Remote: Only Wakeword activity for device ${entry.deviceSerialNumber} found. try again in 0.8s`);
-                                    if (!foundSomething) {
-                                        lastFoundQueueIndex = -2;
-                                    }
+                                    foundWakeWordOnly = true;
                                 }
                             });
                             if (foundSomething) {
@@ -1206,8 +1223,13 @@ class AlexaRemote extends EventEmitter {
                                 if (entry.notFoundCount > maxRetries) {
                                     this._options.logger && this._options.logger(`Alexa-Remote: Reset expected activity for ${entry.deviceSerialNumber} after ${entry.notFoundCount} tries`);
                                     completedEntries.add(entry);
-                                } else if (entry.hasWakeWord && lastFoundQueueIndex === -1) {
-                                    lastFoundQueueIndex = -2;
+                                } else {
+                                    if (foundWakeWordOnly) {
+                                        this._options.logger && this._options.logger(`Alexa-Remote: Only Wakeword activity for device ${entry.deviceSerialNumber} found. try again in 0.8s`);
+                                    }
+                                    if (entry.hasWakeWord && lastFoundQueueIndex === -1) {
+                                        lastFoundQueueIndex = -2;
+                                    }
                                 }
                             }
                         }
@@ -1263,17 +1285,17 @@ class AlexaRemote extends EventEmitter {
     }
 
     generateCookie(email, password, callback) {
-        if (!this.alexaCookie) this.alexaCookie = require('alexa-cookie2');
+        if (!this.alexaCookie) this.alexaCookie = require('./lib/alexa-cookie/alexa-cookie.js');
         this.alexaCookie.generateAlexaCookie(email, password, this._options, callback);
     }
 
     refreshCookie(callback) {
-        if (!this.alexaCookie) this.alexaCookie = require('alexa-cookie2');
+        if (!this.alexaCookie) this.alexaCookie = require('./lib/alexa-cookie/alexa-cookie.js');
         this.alexaCookie.refreshAlexaCookie(this._options, callback);
     }
 
     getAuthApiBearerToken(callback) {
-        if (!this.alexaCookie) this.alexaCookie = require('alexa-cookie2');
+        if (!this.alexaCookie) this.alexaCookie = require('./lib/alexa-cookie/alexa-cookie.js');
         const deviceAppName = (this._options.formerRegistrationData && this._options.formerRegistrationData.deviceAppName) || this.alexaCookie.getDeviceAppName(); // Use the App Name from last cookie response or use default one
         const appVersion = this._options.softwareVersion || '130050002';
         const sdkVersion = this._options.sdkVersion || '20260605N';

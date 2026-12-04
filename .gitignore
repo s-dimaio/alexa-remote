@@ -92,4 +92,7 @@ $RECYCLE.BIN/
 .idea
 AI_PROJECT_HANDBOOK.md
 /sources
+lib/alexa-cookie/lib/formerDataStore.json
+lib/alexa-cookie/test-output/
+test-output/
 

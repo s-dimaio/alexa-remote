@@ -10,3 +10,9 @@ package-lock.json
 appveyor.yml
 AI_PROJECT_HANDBOOK.md
 /sources
+lib/alexa-cookie/lib/formerDataStore.json
+lib/alexa-cookie/test/
+lib/alexa-cookie/example/
+lib/alexa-cookie/test-output/
+example/
+test-output/
