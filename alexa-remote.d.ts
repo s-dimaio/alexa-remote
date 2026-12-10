@@ -629,12 +629,24 @@ declare module "@s-dimaio/alexa-remote" {
         sendTextMessage(
             conversationId: string,
             text: string,
-            callback: CallbackWithErrorAndBody
+            optionsOrCallback?: { lastMessageId?: number } | CallbackWithErrorAndBody,
+            callback?: CallbackWithErrorAndBody
+        ): void;
+
+        getSelfConversation(
+            forceRefresh?: boolean | CallbackWithErrorAndBody,
+            callback?: CallbackWithErrorAndBody
+        ): void;
+
+        sendSelfTextMessage(
+            text: string,
+            callback?: CallbackWithErrorAndBody
         ): void;
 
         deleteConversation(
             conversationId: string,
-            callback: CallbackWithErrorAndBody
+            lastMessageId?: number | CallbackWithErrorAndBody,
+            callback?: CallbackWithErrorAndBody
         ): void;
 
         setReminder(

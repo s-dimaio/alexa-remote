@@ -237,23 +237,40 @@ class AlexaHttp2Push extends EventEmitter {
 
                             return;
                         }
-                        if (chunk.startsWith('Content-Type: application/json')) {
-                            const json_start = chunk.indexOf('{');
-                            const json_end = chunk.lastIndexOf('}');
+                        const trimmedChunk = chunk.trimStart();
+                        if (/^content-type:\s*application\/json/i.test(trimmedChunk)) {
+                            const json_start = trimmedChunk.indexOf('{');
+                            const json_end = trimmedChunk.lastIndexOf('}');
                             if (json_start === -1 || json_end === -1) {
-                                this._options.logger && this._options.logger(`Alexa-Remote HTTP2-PUSH: Unexpected ResponseCould not find json in chunk: ${chunk}`);
+                                this._options.logger && this._options.logger(`Alexa-Remote HTTP2-PUSH: Unexpected Response Could not find json in chunk (len=${trimmedChunk.length})`);
+                                this.emit('unknown', {
+                                    length: trimmedChunk.length,
+                                    contentType: 'application/json',
+                                    hasJson: false
+                                });
                                 return;
                             }
-                            const message = chunk.substring(json_start, json_end + 1);
+                            const message = trimmedChunk.substring(json_start, json_end + 1);
                             try {
                                 const data = JSON.parse(message);
                                 if (!data || !data.directive || !data.directive.payload || !Array.isArray(data.directive.payload.renderingUpdates)) {
-                                    this._options.logger && this._options.logger(`Alexa-Remote HTTP2-PUSH: Unexpected ResponseCould not find renderingUpdates in json: ${message}`);
+                                    const header = data?.directive?.header;
+                                    const payload = data?.directive?.payload;
+                                    const otherDirective = {
+                                        namespace: header?.namespace || null,
+                                        name: header?.name || null,
+                                        topKeys: data && typeof data === 'object' ? Object.keys(data).join(',') : typeof data,
+                                        directiveKeys: data?.directive && typeof data.directive === 'object' ? Object.keys(data.directive).join(',') : 'none',
+                                        payloadKeys: payload && typeof payload === 'object' ? Object.keys(payload).join(',') : 'none'
+                                    };
+                                    this._options.logger && this._options.logger(`Alexa-Remote HTTP2-PUSH: Directive without renderingUpdates: ${JSON.stringify(otherDirective)}`);
+                                    this.emit('directive-other', otherDirective);
                                     return;
                                 }
                                 data.directive.payload.renderingUpdates.forEach(update => {
                                     if (!update || !update.resourceMetadata) {
-                                        this._options.logger && this._options.logger(`Alexa-Remote HTTP2-PUSH: Unexpected ResponseCould not find resourceMetadata in renderingUpdates: ${message}`);
+                                        this._options.logger && this._options.logger('Alexa-Remote HTTP2-PUSH: Unexpected Response Could not find resourceMetadata in renderingUpdates');
+                                        return;
                                     }
                                     const dataContent = JSON.parse(update.resourceMetadata);
 
@@ -266,6 +283,16 @@ class AlexaHttp2Push extends EventEmitter {
                             } catch (err) {
                                 this.emit('unexpected-response', `Could not parse json: ${message}: ${err.message}`);
                             }
+                            return;
+                        }
+                        const nonEmptyChunk = chunk.trim();
+                        if (nonEmptyChunk && !nonEmptyChunk.startsWith('--')) {
+                            const contentTypeMatch = nonEmptyChunk.match(/^content-type:\s*([^\r\n;]+)/im);
+                            this.emit('unknown', {
+                                length: nonEmptyChunk.length,
+                                contentType: contentTypeMatch ? contentTypeMatch[1].trim() : null,
+                                hasJson: nonEmptyChunk.includes('{')
+                            });
                         }
                     });
 

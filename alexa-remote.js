@@ -136,6 +136,10 @@ class AlexaRemote extends EventEmitter {
         this.activityUpdateNotFoundCounter = 0;
         this.activityUpdateTimeout = null;
         this.activityUpdateRunning = false;
+
+        this.commsId = null;
+        this._selfConversationId = null;
+        this._selfLastMessageId = 0;
     }
 
     /**
@@ -326,10 +330,10 @@ class AlexaRemote extends EventEmitter {
     prepare(callback) {
         this.getAccount((err, result) => {
             if (!err && result && Array.isArray(result)) {
-                result.forEach ((account) => {
-                    if (!this.commsId) this.commsId = account.commsId;
-                    //if (!this.directedId) this.directedId = account.directedId;
-                });
+                const selectedCommsId = this._selectSignedInCommsId(result);
+                if (selectedCommsId) {
+                    this.commsId = selectedCommsId;
+                }
             }
 
             this.initDeviceState(() =>
@@ -598,20 +602,28 @@ class AlexaRemote extends EventEmitter {
 
     simulateActivity(deviceSerialNumber, destinationUserId) {
         if (!this._options.autoQueryActivityOnTrigger) return;
-        if (this.activityUpdateTimeout && this.activityUpdateQueue.some(entry => entry.deviceSerialNumber === deviceSerialNumber && entry.destinationUserId === destinationUserId)) return;
+        const alreadyQueued = this.activityUpdateQueue.some(
+            entry => entry.deviceSerialNumber === deviceSerialNumber && entry.destinationUserId === destinationUserId
+        );
+        if (alreadyQueued) return;
 
         this._options.logger && this._options.logger(`Alexa-Remote: Simulate activity for ${deviceSerialNumber} with destinationUserId ${destinationUserId} ... fetch in 1.5s`);
 
-        if (this.activityUpdateTimeout) {
-            clearTimeout(this.activityUpdateTimeout);
-            this.activityUpdateTimeout = null;
-        }
         this.activityUpdateQueue.push({
             deviceSerialNumber: deviceSerialNumber,
             destinationUserId: destinationUserId,
             activityTimestamp: Date.now(),
             notFoundCount: 0
         });
+
+        if (this.activityUpdateRunning) {
+            return;
+        }
+
+        if (this.activityUpdateTimeout) {
+            clearTimeout(this.activityUpdateTimeout);
+            this.activityUpdateTimeout = null;
+        }
         this.activityUpdateTimeout = setTimeout(() => {
             this.activityUpdateTimeout = null;
             this.getPushedActivities();
@@ -659,10 +671,27 @@ class AlexaRemote extends EventEmitter {
             this.emit('ws-connect');
         });
         this.alexahttp2Push.on('unknown', (incomingMsg) => {
+            const summary = incomingMsg && typeof incomingMsg === 'object'
+                ? `len=${incomingMsg.length ?? 0} contentType=${incomingMsg.contentType || 'none'} hasJson=${Boolean(incomingMsg.hasJson)}`
+                : `type=${typeof incomingMsg} len=${incomingMsg ? String(incomingMsg).length : 0}`;
             this._options.logger && this._options.logger(
-                `Alexa-Remote: Push unknown frame type=${typeof incomingMsg} len=${incomingMsg ? String(incomingMsg).length : 0}`
+                `Alexa-Remote: Push unknown frame ${summary}`
             );
             this.emit('ws-unknown-message', incomingMsg);
+        });
+        this.alexahttp2Push.on('directive-other', (info) => {
+            this._options.logger && this._options.logger(
+                `Alexa-Remote: HTTP2 directive-other namespace=${info?.namespace || 'none'} name=${info?.name || 'none'} topKeys=${info?.topKeys || 'none'} directiveKeys=${info?.directiveKeys || 'none'} payloadKeys=${info?.payloadKeys || 'none'}`
+            );
+            this.emit('ws-directive-other', info);
+        });
+        this.alexahttp2Push.on('unexpected-response', (msg) => {
+            const msgStr = msg ? String(msg) : '';
+            const reason = msgStr.includes(':') ? msgStr.split(':').slice(-1)[0].trim() : 'unknown';
+            this._options.logger && this._options.logger(
+                `Alexa-Remote: HTTP2 unexpected-response len=${msgStr.length} reason=${reason}`
+            );
+            this.emit('ws-unexpected-response', { length: msgStr.length, reason });
         });
         this.alexahttp2Push.on('command', (command, payload) => {
             this.emit('command', { 'command': command, 'payload': payload });
@@ -1265,6 +1294,10 @@ class AlexaRemote extends EventEmitter {
             }
 
             if (!err && this.activityUpdateQueue.length) {
+                if (this.activityUpdateTimeout) {
+                    clearTimeout(this.activityUpdateTimeout);
+                    this.activityUpdateTimeout = null;
+                }
                 this.activityUpdateTimeout = setTimeout(() => {
                     this.activityUpdateTimeout = null;
                     this.getPushedActivities();
@@ -2761,14 +2794,140 @@ class AlexaRemote extends EventEmitter {
         });
     }
 
+    /**
+     * Executes an HTTPS request against the Alexa Communications Mobile Service (ACMS),
+     * targeting the canonical global endpoint first with a regional fallback if needed.
+     *
+     * @private
+     * @method _commsHttpsGet
+     * @param {string} path - The relative ACMS endpoint path (mandatory).
+     * @param {Function} [callback] - Callback receiving (err, responseData) (optional).
+     * @param {Object} [flags] - Optional HTTPS request flags such as method and data (optional).
+     * @returns {void}
+     * @example
+     * this._commsHttpsGet('/accounts', (err, res) => {
+     *   if (!err) console.log('Accounts count:', res.length);
+     * });
+     */
+    _commsHttpsGet(path, callback, flags) {
+        const cleanPath = `/${String(path || '').replace(/[\n ]/g, '').replace(/^\/+/, '')}`;
+        const primaryUrl = `https://alexa-comms-mobile-service.amazon.com${cleanPath}`;
+        const primaryFlags = flags ? Object.assign({}, flags) : undefined;
+
+        this.httpsGet(primaryUrl, (err, res) => {
+            const errMsg = err && err.message ? err.message : '';
+            const shouldRetryRegional = Boolean(
+                err &&
+                (!res || /401|403|no body|no JSON/i.test(errMsg)) &&
+                this._options.amazonPage &&
+                this._options.amazonPage.toLowerCase() !== 'amazon.com'
+            );
+
+            if (shouldRetryRegional) {
+                const regionalHost = `alexa-comms-mobile-service.${this._options.amazonPage}`;
+                this._options.logger && this._options.logger(
+                    `Alexa-Remote: ACMS primary host failed (${this._formatError(err)}), retrying on regional host ${regionalHost}`
+                );
+                const regionalUrl = `https://${regionalHost}${cleanPath}`;
+                const regionalFlags = flags ? Object.assign({}, flags) : undefined;
+                return this.httpsGet(regionalUrl, callback, regionalFlags);
+            }
+
+            return callback && callback(err, res);
+        }, primaryFlags);
+    }
+
+    /**
+     * Selects the primary Alexa Communications commsId from the accounts list,
+     * prioritizing the signed-in user and provisioned accounts.
+     *
+     * @private
+     * @method _selectSignedInCommsId
+     * @param {Array<Object>} accounts - The account objects returned by /accounts (mandatory).
+     * @returns {string|null} The resolved commsId or null if unavailable.
+     * @example
+     * const commsId = this._selectSignedInCommsId(accounts);
+     */
+    _selectSignedInCommsId(accounts) {
+        if (!Array.isArray(accounts) || accounts.length === 0) {
+            return null;
+        }
+        const signedIn = accounts.find((account) => account && account.signedInUser === true && account.commsId);
+        if (signedIn) {
+            return signedIn.commsId;
+        }
+        const provisioned = accounts.find((account) => account && account.commsProvisioned === true && account.commsId);
+        if (provisioned) {
+            return provisioned.commsId;
+        }
+        const firstWithComms = accounts.find((account) => account && account.commsId);
+        return firstWithComms ? firstWithComms.commsId : null;
+    }
+
+    /**
+     * Ensures that this.commsId is populated, querying /accounts lazily if necessary.
+     *
+     * @private
+     * @method _ensureCommsId
+     * @param {Function} callback - Callback receiving (err, commsId) (mandatory).
+     * @returns {void}
+     * @example
+     * this._ensureCommsId((err, commsId) => {
+     *   if (!err) console.log('Resolved commsId');
+     * });
+     */
+    _ensureCommsId(callback) {
+        if (this.commsId) {
+            return callback && callback(null, this.commsId);
+        }
+
+        this.getAccount((err, result) => {
+            if (err) {
+                return callback && callback(err, null);
+            }
+            const resolved = this._selectSignedInCommsId(result);
+            if (!resolved) {
+                return callback && callback(new Error('Alexa Communications commsId not available for this account'), null);
+            }
+            this.commsId = resolved;
+            return callback && callback(null, this.commsId);
+        });
+    }
+
+    /**
+     * Retrieves the Alexa Communications accounts associated with the signed-in user.
+     *
+     * @public
+     * @method getAccount
+     * @param {boolean|Function} [includeActors=false] - Whether to include actor metadata, or callback if omitted (optional).
+     * @param {Function} [callback] - Callback receiving (err, accounts) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.getAccount((err, accounts) => {
+     *   if (!err) console.log('Accounts:', accounts.length);
+     * });
+     */
     getAccount(includeActors, callback) {
         if (typeof includeActors === 'function') {
             callback = includeActors;
             includeActors = false;
         }
-        this.httpsGet(`https://alexa-comms-mobile-service.${this._options.amazonPage}/accounts${includeActors ? '?includeActors=true' : ''}`, callback);
+        this._commsHttpsGet(`/accounts${includeActors ? '?includeActors=true' : ''}`, callback);
     }
 
+    /**
+     * Retrieves the Alexa Communications contacts list for the active commsId.
+     *
+     * @public
+     * @method getContacts
+     * @param {Object|Function} [options] - Optional query filters or callback if omitted (optional).
+     * @param {Function} [callback] - Callback receiving (err, contactsResponse) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.getContacts((err, res) => {
+     *   if (!err) console.log('Contacts loaded');
+     * });
+     */
     getContacts(options, callback) {
         if (typeof options === 'function') {
             callback = options;
@@ -2783,20 +2942,37 @@ class AlexaRemote extends EventEmitter {
         if (options.dedupeMode === undefined) options.dedupeMode = 'RemoveCloudOnlyContactDuplicates';
         if (options.homeGroupId === undefined) options.homeGroupId = '';
 
-        this.httpsGet(
-            `https://alexa-comms-mobile-service.${this._options.amazonPage}/users/${this.commsId}/contacts
-            ?includePreferencesByLevel=${options.includePreferencesByLevel}
-            &includeNonAlexaContacts=${options.includeNonAlexaContacts}
-            &includeHomeGroupMembers=${options.includeHomeGroupMembers}
-            &bulkImportOnly=${options.bulkImportOnly}
-            &includeBlockStatus=${options.includeBlockStatus}
-            &dedupeMode=${options.dedupeMode}
-            &homeGroupId=${options.homeGroupId}`,
-            function (err, result) {
-                callback (err, result);
+        this._ensureCommsId((err, commsId) => {
+            if (err) {
+                return callback && callback(err, null);
+            }
+            const query = `/users/${commsId}/contacts` +
+                `?includePreferencesByLevel=${options.includePreferencesByLevel}` +
+                `&includeNonAlexaContacts=${options.includeNonAlexaContacts}` +
+                `&includeHomeGroupMembers=${options.includeHomeGroupMembers}` +
+                `&bulkImportOnly=${options.bulkImportOnly}` +
+                `&includeBlockStatus=${options.includeBlockStatus}` +
+                `&dedupeMode=${options.dedupeMode}` +
+                `&homeGroupId=${options.homeGroupId}`;
+            this._commsHttpsGet(query, (reqErr, result) => {
+                callback && callback(reqErr, result);
             });
+        });
     }
 
+    /**
+     * Retrieves Alexa Communications conversations for the active commsId.
+     *
+     * @public
+     * @method getConversations
+     * @param {Object|Function} [options] - Optional conversation query parameters or callback if omitted (optional).
+     * @param {Function} [callback] - Callback receiving (err, conversationsResponse) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.getConversations({ latest: true, includeHomegroup: true }, (err, res) => {
+     *   if (!err) console.log('Conversations:', res.conversations?.length || 0);
+     * });
+     */
     getConversations(options, callback) {
         if (typeof options === 'function') {
             callback = options;
@@ -2807,18 +2983,89 @@ class AlexaRemote extends EventEmitter {
         if (options.includeHomegroup === undefined) options.includeHomegroup = true;
         if (options.unread === undefined) options.unread = false;
         if (options.modifiedSinceDate === undefined) options.modifiedSinceDate = '1970-01-01T00:00:00.000Z';
-        if (options.includeUserName === undefined) options.includeUserName = true;
 
-        this.httpsGet(
-            `https://alexa-comms-mobile-service.${this._options.amazonPage}/users/${this.commsId}/conversations
-            ?latest=${options.latest}
-            &includeHomegroup=${options.includeHomegroup}
-            &unread=${options.unread}
-            &modifiedSinceDate=${options.modifiedSinceDate}
-            &includeUserName=${options.includeUserName}`,
-            function (err, result) {
-                callback (err, result);
+        this._ensureCommsId((err, commsId) => {
+            if (err) {
+                return callback && callback(err, null);
+            }
+            let query = `/users/${commsId}/conversations` +
+                `?modifiedSinceDate=${options.modifiedSinceDate}` +
+                `&unread=${options.unread}` +
+                `&includeHomegroup=${options.includeHomegroup}` +
+                `&latest=${options.latest}`;
+            if (options.includeUserName === true) {
+                query += '&includeUserName=true';
+            }
+            this._commsHttpsGet(query, (reqErr, result) => {
+                callback && callback(reqErr, result);
             });
+        });
+    }
+
+    /**
+     * Resolves and caches the user's self or HomeGroup Alexa Communications conversation.
+     *
+     * @public
+     * @method getSelfConversation
+     * @param {boolean|Function} [forceRefresh=false] - Whether to bypass the cached conversationId, or callback if omitted (optional).
+     * @param {Function} [callback] - Callback receiving (err, { conversationId, lastMessageId, commsId }) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.getSelfConversation(false, (err, conv) => {
+     *   if (!err) console.log('Self conversation ready:', conv.lastMessageId);
+     * });
+     */
+    getSelfConversation(forceRefresh, callback) {
+        if (typeof forceRefresh === 'function') {
+            callback = forceRefresh;
+            forceRefresh = false;
+        }
+
+        this._ensureCommsId((err, commsId) => {
+            if (err) {
+                return callback && callback(err, null);
+            }
+
+            if (!forceRefresh && this._selfConversationId) {
+                return callback && callback(null, {
+                    conversationId: this._selfConversationId,
+                    lastMessageId: this._selfLastMessageId || 0,
+                    commsId
+                });
+            }
+
+            this.getConversations({ latest: true, includeHomegroup: true, unread: false }, (convErr, res) => {
+                if (convErr) {
+                    return callback && callback(convErr, null);
+                }
+
+                const list = Array.isArray(res && res.conversations)
+                    ? res.conversations
+                    : (Array.isArray(res) ? res : []);
+
+                const selected =
+                    list.find((c) => c && c.conversationId && Array.isArray(c.participants) && c.participants.length === 1 && c.participants[0] === commsId) ||
+                    list.find((c) => c && c.conversationId && Array.isArray(c.participants) && c.participants.some((p) => typeof p === 'string' && p.startsWith('amzn1.comms.id.hg.'))) ||
+                    list.find((c) => c && c.conversationId && c.sendAsCommsId === commsId && c.viewAsCommsId === commsId);
+
+                if (!selected) {
+                    return callback && callback(new Error('No self or HomeGroup conversation found in Alexa Communications'), null);
+                }
+
+                this._selfConversationId = selected.conversationId;
+                this._selfLastMessageId = Number(selected.lastMessageId) || 0;
+
+                this._options.logger && this._options.logger(
+                    `Alexa-Remote: Resolved Alexa Comms self conversation (total=${list.length}, lastMessageId=${this._selfLastMessageId})`
+                );
+
+                return callback && callback(null, {
+                    conversationId: this._selfConversationId,
+                    lastMessageId: this._selfLastMessageId,
+                    commsId
+                });
+            });
+        });
     }
 
     connectBluetooth(serialOrName, btAddress, callback) {
@@ -3790,50 +4037,149 @@ class AlexaRemote extends EventEmitter {
         );
     }*/
 
-    sendTextMessage(conversationId, text, callback) {
-        // [{
-        // 	"conversationId": "amzn1.comms.messaging.id.conversationV2~e48ea7a9-b358-44fa-9be4-e45ae6a37c6a",
-        // 	"clientMessageId": "36772d6a-c2ba-4294-955f-afc3336a444c",
-        // 	"messageId": 1.001,
-        // 	"time": "2019-07-18T21:32:26.863Z",
-        // 	"sender": "amzn1.comms.id.person.amzn1~amzn1.account.AEQ4CW5IVBICJ5PQNYI5RYKBSDXQ",
-        // 	"type": "message/text",
-        // 	"payload": {
-        // 		"text": "Test atest"
-        // 	},
-        // 	"status": 1
-        // }]
+    /**
+     * Sends a text message to an Alexa Communications conversation (which lights up the yellow ring on Echo devices).
+     *
+     * @public
+     * @method sendTextMessage
+     * @param {string} conversationId - Target Alexa Communications conversation identifier (mandatory).
+     * @param {string} text - Text content to send (1 to 1000 characters) (mandatory).
+     * @param {Object|Function} [optionsOrCallback] - Optional options object (`{ lastMessageId }`) or callback if omitted (optional).
+     * @param {Function} [callback] - Callback receiving (err, responseData) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.sendTextMessage(conversationId, 'Custom notification text', { lastMessageId: 5 }, (err, res) => {
+     *   if (!err) console.log('Message sent');
+     * });
+     */
+    sendTextMessage(conversationId, text, optionsOrCallback, callback) {
+        let options = {};
+        let cb = callback;
+        if (typeof optionsOrCallback === 'function') {
+            cb = optionsOrCallback;
+        } else if (optionsOrCallback && typeof optionsOrCallback === 'object') {
+            options = optionsOrCallback;
+        }
 
-        const message = [{
-            conversationId: `amzn1.comms.messaging.id.conversationV2~${uuidv1()}`,
-            clientMessageId: uuidv1(),
-            messageId: 0.001,
-            time: new Date().toISOString(),
-            sender: this.commsId,
-            type: 'message/text',
-            payload: {
-                text: text
-            },
-            status: 1
-        }];
+        if (!conversationId || typeof conversationId !== 'string' || !conversationId.trim()) {
+            return cb && cb(new Error('Conversation ID must be a non-empty string'), null);
+        }
+        if (typeof text !== 'string' || !text.trim()) {
+            return cb && cb(new Error('Message text must be a non-empty string'), null);
+        }
+        const trimmedText = text.trim();
+        if (trimmedText.length > 1000) {
+            return cb && cb(new Error('Message text exceeds maximum length of 1000 characters'), null);
+        }
 
-        this.httpsGet(`https://alexa-comms-mobile-service.${this._options.amazonPage}/users/${this.commsId}/conversations/${conversationId}/messages`,
-            callback,
-            {
-                method: 'POST',
-                data: JSON.stringify (message)
+        const nextMessageId = (options && typeof options.lastMessageId === 'number' && options.lastMessageId >= 0)
+            ? Math.floor(options.lastMessageId) + 1
+            : 1;
+
+        this._ensureCommsId((err, commsId) => {
+            if (err) {
+                return cb && cb(err, null);
             }
-        );
+
+            const targetConversationId = conversationId.trim();
+            const message = [{
+                conversationId: targetConversationId,
+                clientMessageId: uuidv1(),
+                messageId: nextMessageId,
+                time: new Date().toISOString(),
+                sender: commsId,
+                type: 'message/text',
+                payload: {
+                    text: trimmedText
+                },
+                status: 1
+            }];
+
+            this._commsHttpsGet(
+                `/users/${commsId}/conversations/${targetConversationId}/messages`,
+                cb,
+                {
+                    method: 'POST',
+                    data: JSON.stringify(message)
+                }
+            );
+        });
     }
 
+    /**
+     * Sends a custom text message to the signed-in user's own or HomeGroup Alexa Communications conversation,
+     * triggering the persistent yellow ring on Echo devices until the user asks to read messages.
+     *
+     * @public
+     * @method sendSelfTextMessage
+     * @param {string} text - Custom text message to send (1 to 1000 characters) (mandatory).
+     * @param {Function} [callback] - Callback receiving (err, { conversationId, response }) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.sendSelfTextMessage('Front door package arrived', (err, res) => {
+     *   if (!err) console.log('Yellow ring triggered on Echo devices');
+     * });
+     */
+    sendSelfTextMessage(text, callback) {
+        if (typeof text !== 'string' || !text.trim()) {
+            return callback && callback(new Error('Message text must be a non-empty string'), null);
+        }
+        const trimmedText = text.trim();
+        if (trimmedText.length > 1000) {
+            return callback && callback(new Error('Message text exceeds maximum length of 1000 characters'), null);
+        }
+
+        this.getSelfConversation(false, (convErr, conv) => {
+            if (convErr || !conv || !conv.conversationId) {
+                return callback && callback(convErr || new Error('No self or HomeGroup conversation found in Alexa Communications'), null);
+            }
+
+            this.sendTextMessage(conv.conversationId, trimmedText, { lastMessageId: conv.lastMessageId }, (sendErr, sendRes) => {
+                if (sendErr) {
+                    this._selfConversationId = null;
+                    return callback && callback(sendErr, null);
+                }
+
+                this._selfLastMessageId = (conv.lastMessageId || 0) + 1;
+                return callback && callback(null, {
+                    conversationId: conv.conversationId,
+                    response: sendRes
+                });
+            });
+        });
+    }
+
+    /**
+     * Deletes an Alexa Communications conversation up to the given message ID.
+     *
+     * @public
+     * @method deleteConversation
+     * @param {string} conversationId - The conversation identifier to delete (mandatory).
+     * @param {number|Function} [lastMessageId=1] - Last visible message ID, or callback if omitted (optional).
+     * @param {Function} [callback] - Callback receiving (err, responseData) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.deleteConversation(conversationId, 1, (err) => {
+     *   if (!err) console.log('Conversation deleted');
+     * });
+     */
     deleteConversation(conversationId, lastMessageId, callback) {
+        if (typeof lastMessageId === 'function') {
+            callback = lastMessageId;
+            lastMessageId = 1;
+        }
         if (lastMessageId === undefined) {
             lastMessageId = 1;
         }
-        const flags = {
-            method: 'DELETE'
-        };
-        this.httpsGet(`https://alexa-comms-mobile-service.${this._options.amazonPage}/users/${this.commsId}/conversations/${conversationId}?lastMessageId=${lastMessageId}`, callback, flags);
+        this._ensureCommsId((err, commsId) => {
+            if (err) {
+                return callback && callback(err, null);
+            }
+            const flags = {
+                method: 'DELETE'
+            };
+            this._commsHttpsGet(`/users/${commsId}/conversations/${conversationId}?lastMessageId=${lastMessageId}`, callback, flags);
+        });
     }
 
     setReminder(serialOrName, timestamp, label, callback) {
@@ -3841,8 +4187,25 @@ class AlexaRemote extends EventEmitter {
         this.createNotification(notification, callback);
     }
 
+    /**
+     * Retrieves HomeGroup identity details for the signed-in Alexa Communications account.
+     *
+     * @public
+     * @method getHomeGroup
+     * @param {Function} [callback] - Callback receiving (err, identityDetails) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.getHomeGroup((err, res) => {
+     *   if (!err) console.log('HomeGroup ID:', res.homeGroupId);
+     * });
+     */
     getHomeGroup(callback) {
-        this.httpsGet(`https://alexa-comms-mobile-service.${this._options.amazonPage}/users/${this.commsId}/identities?includeUserName=true`, callback);
+        this._ensureCommsId((err, commsId) => {
+            if (err) {
+                return callback && callback(err, null);
+            }
+            this._commsHttpsGet(`/users/${commsId}/identities?includeUserName=true`, callback);
+        });
     }
 
     getDevicePreferences(serialOrName, callback) {
