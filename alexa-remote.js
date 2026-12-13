@@ -1,15 +1,79 @@
+const crypto = require('crypto');
 const https = require('https');
 const querystring = require('querystring');
 const os = require('os');
 //const AlexaWsMqtt = require('./alexa-wsmqtt.js');
 const AlexaHttp2Push = require('./alexa-http2push.js');
+const AvsLiveViewClient = require('./lib/avs-liveview.js');
 const { v1: uuidv1 } = require('uuid');
 const zlib = require('zlib');
 const fsPath = require('path');
 
 const EventEmitter = require('events');
 
-const officialUserAgent = 'PitanguiBridge/2.2.698932.0-[PLATFORM=Android][MANUFACTURER=samsung][RELEASE=11][BRAND=samsung][SDK=30][MODEL=SM-J500FN]';
+const officialUserAgent = 'PitanguiBridge/2.2.739222.0-[PLATFORM=Android][MANUFACTURER=Google][RELEASE=17][BRAND=google][SDK=37][MODEL=Pixel 6]';
+
+const MARKETPLACE_BY_AMAZON_PAGE = {
+    'amazon.it': 'APJ6JRA9NG5V4',
+    'amazon.de': 'A1PA6795UKMFR9',
+    'amazon.co.uk': 'A1F83G8C2ARO7P',
+    'amazon.com': 'ATVPDKIKX0DER',
+    'amazon.fr': 'A13V1IB3VIYZZH',
+    'amazon.es': 'A1RKKUPIHCS9HS',
+    'amazon.ca': 'A2EUQ1WTGCTBG2',
+    'amazon.co.jp': 'A1VC38T7YXB528',
+    'amazon.com.au': 'A39IBJ37TRP1C6',
+    'amazon.in': 'A21TJRUUN4KGV',
+    'amazon.nl': 'A1805IZSGTT6HS',
+    'amazon.com.br': 'A2Q3Y263D00KWC',
+    'amazon.com.mx': 'A1AM78C64UM0Y8',
+    'amazon.se': 'A2NODRKZP88ZB9',
+    'amazon.pl': 'A1C3SOZRARQ6R3',
+    'amazon.com.tr': 'A33AVAJ2PDY3EV',
+    'amazon.ae': 'A2VIGQ35RCS4UG',
+    'amazon.sa': 'A17E79C6D8DWNP',
+    'amazon.sg': 'A19VAU5U5O7RUS',
+    'amazon.com.be': 'AMEN7PMS3EDWL',
+    'amazon.eg': 'ARBP9OOSHTCHU'
+};
+
+const DevicesChannelListEndpointsGraphQlQuery = `query devicesChannelListEndpoints {
+  listEndpoints(listEndpointsInput: {includeHouseholdDevices: true}) {
+    endpoints {
+      id
+      enablement
+      friendlyNameObject {
+        value {
+          text
+        }
+      }
+      alexaEnabledMetadata {
+        iconId
+        isVisible
+        category
+        capabilities
+      }
+      legacyIdentifiers {
+        dmsIdentifier {
+          deviceSerialNumber {
+            value {
+              text
+            }
+          }
+          deviceType {
+            value {
+              text
+            }
+          }
+        }
+        chrsIdentifier {
+          entityId
+        }
+      }
+    }
+  }
+}
+`;
 
 function _00(val) {
     let s = val.toString();
@@ -140,6 +204,10 @@ class AlexaRemote extends EventEmitter {
         this.commsId = null;
         this._selfConversationId = null;
         this._selfLastMessageId = 0;
+
+        this.avsLiveView = null;
+        this._endpointIdMap = null;
+        this._endpointIdMapFetchedAt = 0;
     }
 
     /**
@@ -1315,6 +1383,12 @@ class AlexaRemote extends EventEmitter {
         if (this.alexahttp2Push) {
             this.alexahttp2Push.disconnect();
         }
+        if (this.avsLiveView) {
+            this.avsLiveView.disconnect().catch(() => {});
+            this.avsLiveView = null;
+        }
+        this._endpointIdMap = null;
+        this._endpointIdMapFetchedAt = 0;
     }
 
     generateCookie(email, password, callback) {
@@ -1329,25 +1403,56 @@ class AlexaRemote extends EventEmitter {
 
     getAuthApiBearerToken(callback) {
         if (!this.alexaCookie) this.alexaCookie = require('./lib/alexa-cookie/alexa-cookie.js');
-        const deviceAppName = (this._options.formerRegistrationData && this._options.formerRegistrationData.deviceAppName) || this.alexaCookie.getDeviceAppName(); // Use the App Name from last cookie response or use default one
+        const regData = (this._options && this._options.formerRegistrationData) || this.cookieData || {};
+        const deviceAppName = regData.deviceAppName || this.alexaCookie.getDeviceAppName(); // Use the App Name from last cookie response or use default one
         const appVersion = this._options.softwareVersion || '130050002';
-        const sdkVersion = this._options.sdkVersion || '20260605N';
+        const sdkVersion = this._options.sdkVersion || '20260904N';
+        const deviceSerial = regData.deviceSerial || '';
+        const tokenPayload = {
+            app_name: deviceAppName,
+            app_version: appVersion,
+            source_token_type: 'refresh_token',
+            source_token: this.cookieData && this.cookieData.refreshToken,
+            requested_token_type: 'access_token',
+            device_metadata: Object.assign({
+                device_os_family: 'android',
+                device_type: this._options.deviceType || 'A2TF17PFR55MTB',
+                device_serial: deviceSerial,
+                manufacturer: 'Google',
+                model: this._options.deviceModel || 'Pixel 6',
+                os_version: '37',
+                product: 'oriole'
+            }, this._options.deviceMetadata || {}),
+            map_version: {
+                current_version: sdkVersion,
+                package_name: deviceAppName,
+                platform: 'Android',
+                client_metrics_integrated: true
+            },
+            age_info: this._options.ageInfo || {
+                third_party_age_category: 'NO_SIGNAL'
+            },
+            token_app_id: deviceAppName
+        };
         this.httpsGet(true, `https://api.${this._options.amazonPage}/auth/token`, (err, res) => {
             if (err) {
                 this._options.logger && this._options.logger(`Alexa-Remote: Error getting auth token: ${err.message}`);
                 callback(err);
             }
             else {
-                this._options.logger && this._options.logger(`Alexa-Remote: Auth token: ${res.access_token}`);
+                this._options.logger && this._options.logger(`Alexa-Remote: Auth token refreshed (expires_in=${res && res.expires_in})`);
                 callback(null, res);
             }
         }, {
             method: 'POST',
             headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'User-Agent': this._options.apiMapUserAgent || 'AmazonWebView/MAPClientLib/130050002/Android/11/SM-J500FN'
+                'Content-Type': 'application/json',
+                'User-Agent': this._options.apiMapUserAgent || 'AmazonWebView/MAPClientLib/130050002/Android/17/Pixel 6',
+                'X-Amzn-RequestId': crypto.randomUUID(),
+                'x-amzn-identity-auth-domain': `api.${this._options.amazonPage}`
             },
-            data: `app_name=${encodeURIComponent(deviceAppName)}&app_version=${appVersion}&di.sdk.version=${sdkVersion}&source_token=${encodeURIComponent(this.cookieData.refreshToken)}&requested_token_type=access_token&source_token_type=refresh_token&token_app_id=com.amazon.dee.app`
+            data: JSON.stringify(tokenPayload),
+            redactLogs: true
         });
     }
 
@@ -1367,16 +1472,16 @@ class AlexaRemote extends EventEmitter {
     }
 
     httpsGetAuthApi(path, callback, flags = {}) {
-        if (!this.endpoints && !this.endpoints.alexaApiUrl) {
+        if (!this.endpoints || !this.endpoints.alexaApiUrl) {
             this._options.logger && this._options.logger(`Alexa-Remote: No endpoint set for alexaApiUrl: ${JSON.stringify(this.endpoints)}`);
             return callback && callback(new Error(`No endpoint set for alexaApiUrl: ${JSON.stringify(this.endpoints)}`));
         }
         flags = flags || {};
         flags.host = this.endpoints.alexaApiUrl.replace(/^https?:\/\//, '');
-        flags.headers = flags.headers || {};
         flags.cleanHeader = true;
         flags.headers = flags.headers || {};
-        flags.headers.authorization = this.authApiBearerToken;
+        const formatBearer = (token) => (String(token || '').startsWith('Bearer ') ? token : `Bearer ${token}`);
+        flags.headers.authorization = formatBearer(this.authApiBearerToken);
         flags.headers.authority = flags.host;
         flags.headers['user-agent'] = `${officialUserAgent} ${this._options.apiUserAgentPostfix}`.trim();
         if (!this.authApiBearerToken || Date.now() >= this.authApiBearerExpiry) {
@@ -1384,11 +1489,10 @@ class AlexaRemote extends EventEmitter {
                 if (err) {
                     return callback && callback(err);
                 }
-                flags.headers.authorization = this.authApiBearerToken;
+                flags.headers.authorization = formatBearer(this.authApiBearerToken);
                 this.httpsGet(true, path, callback, flags);
             });
         } else {
-            flags = flags || {};
             this.httpsGet(true, path, callback, flags);
         }
     }
@@ -1518,7 +1622,9 @@ class AlexaRemote extends EventEmitter {
             // TODO maybe handle the case of "non HTTP 200 responses" better and return accordingly?
             // maybe set err AND body?
             // add x-amzn-ErrorType header to err? (e.g. 400 on /player: ExpiredPlayQueueException:http://internal.amazon.com/coral/com.amazon.dee.web.coral.model/)
-            this._options.logger && this._options.logger(`Alexa-Remote: Response: ${JSON.stringify(ret)}`);
+            this._options.logger && this._options.logger(
+                flags.redactLogs ? 'Alexa-Remote: Response: [REDACTED]' : `Alexa-Remote: Response: ${JSON.stringify(ret)}`
+            );
             if ((body.includes('ThrottlingException') || body.includes('Rate exceeded') || body.includes('Too many requests')) && !flags.isRetry) {
                 let delay = Math.floor(Math.random() * 3000) + 10000;
                 if (body.includes('Too many requests')) {
@@ -1601,7 +1707,10 @@ class AlexaRemote extends EventEmitter {
         delete logOptions.headers.authorization;
         delete logOptions.headers.authority;
         delete logOptions.headers['user-agent'];
-        this._options.logger && this._options.logger(`Alexa-Remote: Sending Request with ${JSON.stringify(logOptions)} ${options.authorization ? '+AccessToken' : ''}${(options.method === 'POST' || options.method === 'PUT' || options.method === 'DELETE') ? ` and data=${flags.data}` : ''}`);
+        const bodyLogSuffix = (options.method === 'POST' || options.method === 'PUT' || options.method === 'DELETE')
+            ? ` and data=${flags.redactLogs ? '[REDACTED]' : flags.data}`
+            : '';
+        this._options.logger && this._options.logger(`Alexa-Remote: Sending Request with ${JSON.stringify(logOptions)} ${options.authorization ? '+AccessToken' : ''}${bodyLogSuffix}`);
 
         let req;
         let responseReceived = false;
@@ -1733,7 +1842,7 @@ class AlexaRemote extends EventEmitter {
     }
 
     getUsersMe(callback) {
-        this.httpsGetCall('/api/users/me?platform=ios&version=2.2.651540.0', callback);
+        this.httpsGetCall('/api/users/me?platform=android&version=', callback);
     }
 
     getHousehold(callback) {
@@ -2191,7 +2300,10 @@ class AlexaRemote extends EventEmitter {
         };
 
         // send request
-        this.httpsGet(`https://skills-store.${this._options.amazonPage}/app/secure/your-skills-page?deviceType=app&ref-suffix=ysa_gw&pfm=A1PA6795UKMFR9&cor=DE&lang=en-us&_=%t`, function (err, res) {
+        const skillsStoreBase = (this.endpoints && this.endpoints.skillsStoreUrl)
+            ? this.endpoints.skillsStoreUrl.replace(/\/$/, '')
+            : `https://skills-store.${this._options.amazonPage}`;
+        this.httpsGet(`${skillsStoreBase}/app/secure/your-skills-page?deviceType=app&ref-suffix=ysa_gw&pfm=A1PA6795UKMFR9&cor=DE&lang=en-us&_=%t`, function (err, res) {
             const data = res.find(o => o.block === 'data' && Array.isArray(o.contents))
                 .contents
                 .find(o => o.id === 'skillsPageData')
@@ -3889,14 +4001,7 @@ class AlexaRemote extends EventEmitter {
     }
 
     getMusicProviders(callback) {
-        this.httpsGet('/api/behaviors/entities?skillId=amzn1.ask.1p.music',
-            callback,
-            {
-                headers: {
-                    'Routines-Version': '3.0.264101'
-                }
-            }
-        );
+        this.httpsGet('/api/behaviors/entities?skillId=amzn1.ask.1p.music', callback);
     }
 
     playMusicProvider(serialOrName, providerId, searchPhrase, callback) {
@@ -4337,9 +4442,6 @@ class AlexaRemote extends EventEmitter {
         this.httpsGet('/api/behaviors/entities?skillId=amzn1.ask.1p.smarthome',
             callback,
             {
-                headers: {
-                    'Routines-Version': '3.0.264101'
-                },
                 timeout: 30000
             }
         );
@@ -4349,9 +4451,6 @@ class AlexaRemote extends EventEmitter {
         this.httpsGet('/api/behaviors/entities?skillId=amzn1.ask.1p.routines.firetv',
             callback,
             {
-                headers: {
-                    'Routines-Version': '3.0.264101'
-                },
                 timeout: 30000
             }
         );
@@ -4361,9 +4460,6 @@ class AlexaRemote extends EventEmitter {
         this.httpsGet('/api/behaviors/actionDefinitions?skillId=amzn1.ask.1p.smarthome',
             callback,
             {
-                headers: {
-                    'Routines-Version': '3.0.264101'
-                },
                 timeout: 30000
             }
         );
@@ -4373,9 +4469,6 @@ class AlexaRemote extends EventEmitter {
         this.httpsGet('/api/behaviors/entities?skillId=amzn1.ask.1p.sound',
             callback,
             {
-                headers: {
-                    'Routines-Version': '3.0.264101'
-                },
                 timeout: 30000
             }
         );
@@ -4799,6 +4892,360 @@ class AlexaRemote extends EventEmitter {
 
 
         this.httpsGet(`/api/np/queue?deviceSerialNumber=${dev.serialNumber}&deviceType=${dev.deviceType}&size=${size}&_=%t`, callback);
+    }
+
+    /**
+     * Resolves the Amazon marketplace ID corresponding to the configured amazonPage or explicit option.
+     *
+     * @private
+     * @method _getMarketplaceId
+     * @returns {string} Amazon marketplace ID string (e.g. APJ6JRA9NG5V4).
+     * @example
+     * const marketplaceId = this._getMarketplaceId();
+     */
+    _getMarketplaceId() {
+        if (this._options && this._options.marketplaceId) {
+            return this._options.marketplaceId;
+        }
+        const page = String((this._options && this._options.amazonPage) || 'amazon.de').toLowerCase();
+        return MARKETPLACE_BY_AMAZON_PAGE[page] || 'ATVPDKIKX0DER';
+    }
+
+    /**
+     * Executes a GraphQL request against `/nexus/v1/graphql` using Android AlexaApp metadata headers.
+     *
+     * @private
+     * @method _graphqlNexusRequest
+     * @param {object|Array<object>} payload - Single GraphQL payload or array of batched GraphQL operations (mandatory).
+     * @param {Function} callback - Node callback invoked with (err, parsedJson) (mandatory).
+     * @returns {void}
+     * @example
+     * this._graphqlNexusRequest([{ operationName: 'devicesChannelListEndpoints', variables: {}, query }], (err, res) => {});
+     */
+    _graphqlNexusRequest(payload, callback) {
+        const marketplaceId = this._getMarketplaceId();
+        const request = {
+            method: 'POST',
+            headers: {
+                'Accept': '*/*',
+                'x-amzn-marketplace-id': marketplaceId,
+                'x-amzn-client': 'AlexaApp',
+                'x-amzn-os-name': 'android',
+                'x-amzn-devicetype-id': (this._options && this._options.deviceType) || 'A2TF17PFR55MTB',
+                'x-amzn-build-version': (this._options && this._options.softwareVersion) || '967522205',
+                'x-amzn-os-version': '17',
+                'x-amzn-devicetype': 'phone',
+                'Content-Type': 'application/json'
+            },
+            data: JSON.stringify(payload),
+            timeout: 15000
+        };
+        this.httpsGet('/nexus/v1/graphql', callback, request);
+    }
+
+    /**
+     * Retrieves and caches a serialNumber-to-endpointId lookup map for Alexa Echo / SmartHome endpoints.
+     * Uses `devicesChannelListEndpoints` first and falls back to `getSmarthomeDevicesV2` when needed.
+     *
+     * @public
+     * @method getEndpointIdMap
+     * @param {boolean|Function} [forceRefresh=false] - Bypass cached endpoint map if true, or callback when omitted (optional).
+     * @param {Function} [callback] - Callback receiving (err, endpointMap) keyed by DMS deviceSerialNumber (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.getEndpointIdMap(false, (err, map) => {
+     *   if (!err) console.log(map['G090XXXXXXXX0001']?.endpointId);
+     * });
+     */
+    getEndpointIdMap(forceRefresh, callback) {
+        if (typeof forceRefresh === 'function') {
+            callback = forceRefresh;
+            forceRefresh = false;
+        }
+
+        const cacheFresh = this._endpointIdMap && (Date.now() - this._endpointIdMapFetchedAt < 10 * 60 * 1000);
+        if (!forceRefresh && cacheFresh) {
+            return callback && callback(null, this._endpointIdMap);
+        }
+
+        const payload = [{
+            operationName: 'devicesChannelListEndpoints',
+            variables: {},
+            query: DevicesChannelListEndpointsGraphQlQuery
+        }];
+
+        this._graphqlNexusRequest(payload, (err, res) => {
+            const buildMapFromEndpoints = (endpointsList) => {
+                const map = {};
+                if (!Array.isArray(endpointsList)) return map;
+                for (const ep of endpointsList) {
+                    const serial = ep &&
+                        ep.legacyIdentifiers &&
+                        ep.legacyIdentifiers.dmsIdentifier &&
+                        ep.legacyIdentifiers.dmsIdentifier.deviceSerialNumber &&
+                        ep.legacyIdentifiers.dmsIdentifier.deviceSerialNumber.value &&
+                        ep.legacyIdentifiers.dmsIdentifier.deviceSerialNumber.value.text;
+                    const deviceType = ep &&
+                        ep.legacyIdentifiers &&
+                        ep.legacyIdentifiers.dmsIdentifier &&
+                        ep.legacyIdentifiers.dmsIdentifier.deviceType &&
+                        ep.legacyIdentifiers.dmsIdentifier.deviceType.value &&
+                        ep.legacyIdentifiers.dmsIdentifier.deviceType.value.text;
+                    const endpointId = (ep && (ep.id || ep.endpointId)) || null;
+                    if (!serial || !endpointId) continue;
+                    // Skip virtual Alexa app endpoints so physical Echo hardware wins if duplicate serials exist
+                    if (deviceType === 'A2TF17PFR55MTB' || deviceType === 'A2IVLV5VM2W81') continue;
+
+                    map[serial] = {
+                        endpointId,
+                        deviceType: deviceType || null,
+                        enablement: ep.enablement || null,
+                        friendlyName: ep.friendlyNameObject && ep.friendlyNameObject.value && ep.friendlyNameObject.value.text || ep.friendlyName || null,
+                        capabilities: ep.alexaEnabledMetadata && Array.isArray(ep.alexaEnabledMetadata.capabilities)
+                            ? ep.alexaEnabledMetadata.capabilities
+                            : []
+                    };
+                }
+                return map;
+            };
+
+            let endpoints = null;
+            if (!err && res) {
+                const first = Array.isArray(res) ? res[0] : res;
+                endpoints = first && first.data && first.data.listEndpoints && first.data.listEndpoints.endpoints;
+            }
+
+            if (Array.isArray(endpoints) && endpoints.length > 0) {
+                const map = buildMapFromEndpoints(endpoints);
+                this._endpointIdMap = map;
+                this._endpointIdMapFetchedAt = Date.now();
+                this._options.logger && this._options.logger(`Alexa-Remote: Cached ${Object.keys(map).length} DMS endpointId mappings via devicesChannelListEndpoints`);
+                return callback && callback(null, map);
+            }
+
+            // Fallback to getSmarthomeDevicesV2 if devicesChannelListEndpoints returned error or empty
+            this.getSmarthomeDevicesV2((fallbackErr, items) => {
+                if (fallbackErr) {
+                    return callback && callback(err || fallbackErr, null);
+                }
+                const map = buildMapFromEndpoints(items);
+                this._endpointIdMap = map;
+                this._endpointIdMapFetchedAt = Date.now();
+                this._options.logger && this._options.logger(`Alexa-Remote: Cached ${Object.keys(map).length} DMS endpointId mappings via fallback`);
+                return callback && callback(null, map);
+            });
+        });
+    }
+
+    /**
+     * Queries pre-flight camera Live View settings (Home Monitoring / liveView and privacy shutter state) for an Echo device.
+     *
+     * @public
+     * @method getDeviceLiveViewStatus
+     * @param {string|object} serialOrName - Device serial number, name, or device object (mandatory).
+     * @param {Function} callback - Callback receiving (err, statusObject) (mandatory).
+     * @returns {void}
+     * @example
+     * alexaRemote.getDeviceLiveViewStatus('G090XXXXXXXX0001', (err, status) => {
+     *   if (!err) console.log(status.liveViewEnabled, status.privacyShutterClosed);
+     * });
+     */
+    getDeviceLiveViewStatus(serialOrName, callback) {
+        const dev = this.find(serialOrName);
+        if (!dev) return callback && callback(new Error('Unknown Device or Serial number'), null);
+
+        this.getDeviceSettings(dev, 'liveView', (liveErr, liveViewVal) => {
+            if (liveErr) {
+                return callback && callback(liveErr, null);
+            }
+
+            const hasPrivacyReporter = Array.isArray(dev.capabilities) && dev.capabilities.includes('ALEXA_PRIVACY_STATE_REPORTER');
+            const buildResult = (privacyVal) => ({
+                serialNumber: dev.serialNumber,
+                liveViewRaw: liveViewVal === undefined ? null : liveViewVal,
+                liveViewEnabled: liveViewVal === 'ENABLED',
+                privacyReporterSupported: hasPrivacyReporter,
+                privacyButtonStateRaw: privacyVal === undefined ? null : privacyVal,
+                privacyShutterClosed: hasPrivacyReporter && privacyVal === 'ENABLED'
+            });
+
+            if (!hasPrivacyReporter) {
+                return callback && callback(null, buildResult(null));
+            }
+
+            this.getDeviceSettings(dev, 'alexaPrivacyStateReporterPrivacyButtonState', (privErr, privacyVal) => {
+                if (privErr) {
+                    this._options.logger && this._options.logger(
+                        `Alexa-Remote: Ignoring privacy shutter query error for ${dev.serialNumber}: ${privErr.message}`
+                    );
+                    return callback && callback(null, buildResult(null));
+                }
+                return callback && callback(null, buildResult(privacyVal));
+            });
+        });
+    }
+
+    /**
+     * Lazily creates or returns the shared AVS HTTP/2 LiveView signaling client.
+     *
+     * @private
+     * @method _getLiveViewClient
+     * @returns {AvsLiveViewClient} Active AvsLiveViewClient instance.
+     * @example
+     * const client = this._getLiveViewClient();
+     */
+    _getLiveViewClient() {
+        if (!this.avsLiveView) {
+            this.avsLiveView = new AvsLiveViewClient({
+                logger: this._options && this._options.logger,
+                acceptLanguage: (this._options && this._options.acceptLanguage) || 'en-US,en;q=0.9',
+                getAccessToken: (forceRefresh) => new Promise((resolve, reject) => {
+                    if (forceRefresh) {
+                        this.authApiBearerExpiry = 0;
+                    }
+                    this.updateApiBearerToken((err) => {
+                        if (err || !this.authApiBearerToken) {
+                            return reject(err || new Error('Unable to refresh Alexa API bearer token'));
+                        }
+                        return resolve(this.authApiBearerToken);
+                    });
+                }),
+                registerCapabilities: () => new Promise((resolve) => {
+                    this.registerAvsCapabilities((err, ok) => {
+                        resolve(!err && Boolean(ok));
+                    });
+                })
+            });
+
+            this.avsLiveView.on('sessionStopped', (info) => {
+                this.emit('liveview-session-stopped', info);
+            });
+            this.avsLiveView.on('sessionFailure', (info) => {
+                this.emit('liveview-session-failure', info);
+            });
+        }
+        return this.avsLiveView;
+    }
+
+    /**
+     * Explicitly registers AVS device capabilities (@self) using a fresh Atna| access token.
+     *
+     * @public
+     * @method registerAvsCapabilities
+     * @param {Function} [callback] - Optional callback receiving (err, registeredBoolean) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.registerAvsCapabilities((err, ok) => console.log('Registered:', ok));
+     */
+    registerAvsCapabilities(callback) {
+        if (!this.alexaCookie) {
+            this.alexaCookie = require('./lib/alexa-cookie/alexa-cookie.js');
+        }
+        if (typeof this.alexaCookie.registerCapabilities !== 'function') {
+            return callback && callback(new Error('alexaCookie.registerCapabilities is unavailable'), false);
+        }
+        this.updateApiBearerToken((err) => {
+            if (err || !this.authApiBearerToken) {
+                return callback && callback(err || new Error('No bearer token available'), false);
+            }
+            this.alexaCookie.registerCapabilities(this.authApiBearerToken, (regErr, ok) => {
+                callback && callback(regErr || null, Boolean(ok));
+            }, this._options);
+        });
+    }
+
+    /**
+     * Starts an AVS WebRTC LiveView camera session for a compatible Echo Show device.
+     *
+     * @public
+     * @method startLiveView
+     * @param {string|object} serialOrName - Device serial number, name, or device object (mandatory).
+     * @param {string|Function} offerSdpOrFactory - WebRTC SDP offer string or async `(initContext) => Promise<string>` factory (mandatory).
+     * @param {object|Function} [options] - Optional settings (`{ sdpTransformer, postAnswerGraceMs }`), or callback if omitted (optional).
+     * @param {Function} [callback] - Callback receiving (err, { sessionId, correlationToken, answerSdp, iceServers, startLiveView, endpointId }) (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.startLiveView('G090XXXXXXXX0001', offerSdp, (err, res) => {
+     *   if (!err) console.log('Session:', res.sessionId);
+     * });
+     */
+    startLiveView(serialOrName, offerSdpOrFactory, options, callback) {
+        if (typeof options === 'function') {
+            callback = options;
+            options = {};
+        }
+        options = options || {};
+
+        const dev = this.find(serialOrName);
+        if (!dev) return callback && callback(new Error('Unknown Device or Serial number'), null);
+        const isOfferFactory = typeof offerSdpOrFactory === 'function';
+        const isOfferString = typeof offerSdpOrFactory === 'string' && offerSdpOrFactory.length > 0;
+        if (!isOfferFactory && !isOfferString) {
+            return callback && callback(new Error('Invalid offerSdp'), null);
+        }
+
+        const startWithEndpointId = (endpointId) => {
+            const sessionParams = {
+                endpointId,
+                offerSdp: isOfferString ? offerSdpOrFactory : undefined,
+                createOffer: isOfferFactory ? offerSdpOrFactory : undefined,
+                sdpTransformer: options.sdpTransformer
+            };
+            if (typeof options.postAnswerGraceMs === 'number') {
+                sessionParams.postAnswerGraceMs = options.postAnswerGraceMs;
+            }
+            this._getLiveViewClient()
+                .startSession(sessionParams)
+                .then((res) => {
+                    callback && callback(null, Object.assign({ endpointId }, res));
+                })
+                .catch((err) => {
+                    callback && callback(err, null);
+                });
+        };
+
+        this.getEndpointIdMap(false, (mapErr, endpointMap) => {
+            if (mapErr) {
+                return callback && callback(mapErr, null);
+            }
+            const cachedEntry = endpointMap && endpointMap[dev.serialNumber];
+            if (cachedEntry && cachedEntry.endpointId) {
+                return startWithEndpointId(cachedEntry.endpointId);
+            }
+
+            // Refresh GraphQL endpoint map once in case device was recently provisioned
+            this.getEndpointIdMap(true, (refreshErr, refreshedMap) => {
+                if (refreshErr) {
+                    return callback && callback(refreshErr, null);
+                }
+                const refreshedEntry = refreshedMap && refreshedMap[dev.serialNumber];
+                if (!refreshedEntry || !refreshedEntry.endpointId) {
+                    return callback && callback(new Error(`Unable to resolve SmartHome endpointId for device ${dev.serialNumber}`), null);
+                }
+                return startWithEndpointId(refreshedEntry.endpointId);
+            });
+        });
+    }
+
+    /**
+     * Stops an active AVS LiveView WebRTC session cleanly.
+     *
+     * @public
+     * @method stopLiveView
+     * @param {string} sessionId - AVS sessionId returned by startLiveView (mandatory).
+     * @param {Function} [callback] - Optional callback receiving (err) when stop signaling finishes (optional).
+     * @returns {void}
+     * @example
+     * alexaRemote.stopLiveView(sessionId, () => console.log('LiveView stopped'));
+     */
+    stopLiveView(sessionId, callback) {
+        if (!sessionId || typeof sessionId !== 'string') {
+            return callback && callback(null);
+        }
+        this._getLiveViewClient()
+            .stopSession(sessionId)
+            .then(() => callback && callback(null))
+            .catch((err) => callback && callback(err));
     }
 }
 

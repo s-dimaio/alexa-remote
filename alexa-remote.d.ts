@@ -839,5 +839,29 @@ declare module "@s-dimaio/alexa-remote" {
             size: number | CallbackWithErrorAndBody,
             callback?: CallbackWithErrorAndBody
         ): void;
+
+        getEndpointIdMap(
+            forceRefresh: boolean | CallbackWithErrorAndBody,
+            callback?: CallbackWithErrorAndBody
+        ): void;
+
+        getDeviceLiveViewStatus(
+            serialOrName: SerialOrName,
+            callback: CallbackWithErrorAndBody
+        ): void;
+
+        registerAvsCapabilities(callback?: CallbackWithErrorAndBody): void;
+
+        startLiveView(
+            serialOrName: SerialOrName,
+            offerSdpOrFactory: string | ((initContext: { sessionId: string; correlationToken: string; endpointId: string; iceServers: any[]; startLiveView: any; initiateSession: any }) => Promise<string> | string),
+            options?: { sdpTransformer?: (offerSdp: string, initiatePayload: any) => string; postAnswerGraceMs?: number } | CallbackWithErrorAndBody,
+            callback?: CallbackWithErrorAndBody
+        ): void;
+
+        stopLiveView(
+            sessionId: string,
+            callback?: CallbackWithErrorAndBody
+        ): void;
     }
 }

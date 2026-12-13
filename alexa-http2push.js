@@ -75,7 +75,7 @@ class AlexaHttp2Push extends EventEmitter {
                 ':scheme': 'https',
                 'authorization': `Bearer ${this.access_token}`,
                 'accept-encoding': 'gzip',
-                'user-agent': 'okhttp/4.3.2-SNAPSHOT',
+                'user-agent': 'okhttp/4.12.0',
             };
 
             const onHttp2Close = (code, reason, immediateReconnect) => {
